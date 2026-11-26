@@ -8,6 +8,9 @@ namespace rehab { namespace drivers {
 namespace {
 constexpr uint8_t common = 0x00, socket0 = 0x08, tx_buffer = 0x10, rx_buffer = 0x18;
 constexpr uint16_t gwip = 0x0001, smip = 0x0005, source_ip = 0x000f;
+#if defined(REHAB_V13)
+constexpr uint16_t source_mac = 0x0009;
+#endif
 constexpr uint16_t gint = 0x0015, phy_cfg = 0x002e, chipv = 0x0039, chip_config = 0x003e;
 constexpr uint16_t sn_mode = 0x0000, sn_ctrl = 0x0001, sn_int = 0x0002, sn_sta = 0x0003;
 constexpr uint16_t sn_port = 0x0004, sn_rx_size = 0x001e, sn_tx_size = 0x001f;
@@ -187,12 +190,21 @@ bool Ch394::configure_step() {
         case 15: if (!write8(socket0, sn_tx_size, 4)) return false; break;
         case 16: if (!transfer(common, gwip, true, config_.gateway, 4)) return false; break;
         case 17: if (!transfer(common, smip, true, config_.netmask, 4)) return false; break;
-        case 18: if (!transfer(common, source_ip, true, config_.ip, 4)) return false; break;
+        case 18:
+#if defined(REHAB_V13)
+            // Program and verify the selected MAC before exposing the new IP to ARP.
+            if (config_.mac[0]) break;
+#endif
+            if (!transfer(common, source_ip, true, config_.ip, 4)) return false;
+            break;
         case 19: if (!write8(common, chip_config, 0)) return false; break;
         case 20: if (!write8(common, 0x0018, 1)) return false; break; // Socket0 INT, task-polled PC8
         case 21: if (!write8(socket0, sn_mode, 1)) return false; break;
         case 22: if (!write16(sn_port, config_.port)) return false; break;
         case 23:
+#if defined(REHAB_V13)
+            if (config_.mac[0]) break;
+#endif
             if (!transfer(common, source_ip, false, scratch_, 4) || std::memcmp(scratch_, config_.ip, 4)) return false;
             break;
         case 24:
@@ -204,6 +216,22 @@ bool Ch394::configure_step() {
         case 26: if (!read8(common, chip_config, scratch_[0]) || scratch_[0] != 0) return false; break;
         case 27: if (!read8(socket0, sn_rx_size, scratch_[0]) || scratch_[0] != 4) return false; break;
         case 28: if (!read8(socket0, sn_tx_size, scratch_[0]) || scratch_[0] != 4) return false; break;
+#if defined(REHAB_V13)
+        case 29:
+            if (config_.mac[0] && !transfer(common, source_mac, true, config_.mac, sizeof(config_.mac))) return false;
+            break;
+        case 30:
+            if (config_.mac[0] && (!transfer(common, source_mac, false, scratch_, sizeof(config_.mac)) ||
+                    std::memcmp(scratch_, config_.mac, sizeof(config_.mac)))) return false;
+            break;
+        case 31:
+            if (config_.mac[0] && !transfer(common, source_ip, true, config_.ip, 4)) return false;
+            break;
+        case 32:
+            if (config_.mac[0] && (!transfer(common, source_ip, false, scratch_, 4) ||
+                    std::memcmp(scratch_, config_.ip, 4))) return false;
+            break;
+#endif
         default: status_.state = State::OpenSocket; return true;
     }
     ++configure_index_;

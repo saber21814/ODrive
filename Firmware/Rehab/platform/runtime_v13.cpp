@@ -9,6 +9,7 @@
 #include <odrive_main.h>
 #include <low_level.h>
 #include <freertos_vars.h>
+#include "MotorControl/nvm_config.hpp"
 #include "board_access.hpp"
 #include "temperature.hpp"
 #include "Rehab/drivers/hx711.hpp"
@@ -16,6 +17,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+extern ConfigManager config_manager;
+
 namespace rehab { namespace platform {
 namespace {
 #if !REHAB_ENABLE_APPLICATION
@@ -143,6 +146,10 @@ uint32_t new_session(void*) {
     return 0;
 #endif
 }
+uint32_t active_network_slot=0;
+wire::DeviceIdentity device_identity(void*) {
+    return {active_network_slot, serial_number};
+}
 #if REHAB_ENABLE_NETWORK
 drivers::Ch394 network(ext_spi_arbiter);
 drivers::NetworkConfig pending_network;
@@ -162,6 +169,7 @@ Result set_network(void*,const uint8_t* bytes,size_t length) {
     CRITICAL_SECTION(){
         if(!quiescent_axis())return Result::Busy;
         if(dispatching_command && dispatch_fault_generation!=fault_generation)return Result::Stale;
+        std::memcpy(c.mac,pending_network.mac,sizeof(c.mac));
         pending_network=c;++network_revision;
     }
     return Result::Ok; // Accepted, readiness is asynchronous and reported.
@@ -176,13 +184,14 @@ wire::Hooks hooks={nullptr,new_session,take_control,release_control,
     [](void*,uint16_t cmd,Result result){
         // Cached duplicates bypass command_log and cannot renew the lease.
         if(cmd==uint16_t(wire::Command::Heartbeat) && result==Result::Ok)owner_heartbeat_us=now_us();
-        if(cmd!=uint16_t(wire::Command::Heartbeat) && cmd!=uint16_t(wire::Command::Status))log(cmd,uint32_t(result));},
-    [](void*){trip(FaultStop);},begin_mutation,end_mutation};
+        if(cmd!=uint16_t(wire::Command::Heartbeat) && cmd!=uint16_t(wire::Command::Status) &&
+           cmd!=uint16_t(wire::Command::GetIdentity))log(cmd,uint32_t(result));},
+    [](void*){trip(FaultStop);},begin_mutation,end_mutation,device_identity};
 wire::Service service(engine,hooks);
 #else
 wire::PeripheralHooks hooks={nullptr,new_session,
     [](void*,unsigned i){return diagnostic_word(i);},set_network,
-    [](void*){trip(FaultStop);}};
+    [](void*){trip(FaultStop);},device_identity};
 wire::PeripheralService service(hooks);
 #endif
 void handle_frame(unsigned port,const wire::Frame& frame,wire::Frame& response) {
@@ -241,6 +250,21 @@ void network_main(void*) {
 #endif
 } // namespace
 
+uint32_t network_slot() {
+    return active_network_slot;
+}
+
+bool set_network_slot(uint32_t slot) {
+    CRITICAL_SECTION() {
+        if (!quiescent_axis()) return false;
+#if REHAB_ENABLE_APPLICATION
+        if (owner_session) return false;
+#endif
+        return config_manager.set_network_slot(slot, serial_number);
+    }
+    return false;
+}
+
 void early_init() {
     CoreDebug->DEMCR|=CoreDebug_DEMCR_TRCENA_Msk;DWT->CTRL|=DWT_CTRL_CYCCNTENA_Msk;
     const bool subscribed=board_access::stop_gpio().subscribe(true,true,[](void*) {
@@ -258,8 +282,18 @@ void early_init() {
     axes[0].config_.startup_encoder_offset_calibration=false;
     axes[0].config_.startup_homing=false;
     axes[0].config_.startup_closed_loop_control=false;
-    pending_network=drivers::NetworkConfig{{192,168,11,2},{0,0,0,0},{255,255,255,0},39400};
-    ++network_revision;
+#if REHAB_ENABLE_NETWORK
+    active_network_slot=odrv.user_config_loaded_ ? config_manager.network_slot(serial_number) : 0;
+    if (active_network_slot) {
+        const auto slot=static_cast<uint8_t>(active_network_slot);
+        pending_network=drivers::NetworkConfig{
+            {192,168,11,static_cast<uint8_t>(20 + slot)},{0,0,0,0},{255,255,255,0},39400,
+            {0x02,0x52,0x48,0x00,0x00,slot}};
+        ++network_revision;
+    } else {
+        config_manager.set_network_slot(0,serial_number);
+    }
+#endif
 #if REHAB_ENABLE_PROTOCOL
     odrv.config_.usb_cdc_protocol=ODrive::STREAM_PROTOCOL_TYPE_REHAB;
     __HAL_RCC_RNG_CLK_ENABLE();RNG->CR|=RNG_CR_RNGEN;

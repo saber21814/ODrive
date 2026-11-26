@@ -4,7 +4,7 @@
 
 ## 当前行为
 
-默认 `full`（stage 6），开机原生控制、轴待机、owner=0。网口保持 `192.168.11.2:39400`。`peripherals`（stage 2）可显式构建，仍只提供原生控制和基础外设。
+默认 `full`（stage 6），开机原生控制、轴待机、owner=0。`peripherals`（stage 2）仍只提供原生控制和基础外设。六路版按板卡通道号启动网口，首次使用或从 FOCV2.3 升级后先通过 USB 配置通道。
 
 未接管时，训练配置、HX711 和训练心跳均不限制原生三环；训练钩子不写控制器、不改变模式、不喂原生看门狗。原生 STOP、DRV、母线、电流及制动保护始终保留。默认过压仍可能为 0V，必须由用户按实际供电明确配置；本次未回填 24V 参数，也未自动保存配置。
 
@@ -25,6 +25,8 @@ make flash
 ```
 
 默认烧录 full。回退版本明确使用 `python -B Rehab/scripts/project.py flash --profile peripherals`。本次实现过程未执行上述命令。
+
+已有构建产物时，可先运行 `python -B Rehab/scripts/project.py check`，再用现有烧录工具逐板写入并校验同一份 `build/rehab/v13/full/ODriveFirmware.hex`。这条路径可直接使用已构建的镜像。
 
 重新连接 odrivetool，在 `In [...]` 先只读回：
 
@@ -47,12 +49,37 @@ assert a.current_state == 1 and not a.motor.is_armed
 
 ## 原生测试通过后再连接训练客户端
 
+### 六块板烧录同一个镜像
+
+使用同一个 V1.3 `full` 镜像。上位机设为 `192.168.11.10/24`，通道 1–6 对应 `192.168.11.21–26/24`，TCP 端口均为 `39400`。逐板接 USB，在 odrivetool 确认板卡处于 IDLE、PWM 未使能、训练已释放，然后配置当前物理通道。以下以通道 1 为例。
+
+```python
+print(f"{dev0.serial_number:012X}")
+assert dev0.axis0.current_state == 1 and not dev0.axis0.motor.is_armed
+assert dev0.rehab.set_network_slot(1)
+dev0.save_configuration()
+```
+
+保存会重启，USB 会断开。重新连同一序列号，读回 `dev0.rehab.network_slot`，确认与板卡标号一致。通道 `0` 表示等待配置，设置 `0` 并保存可撤销配置。原配置 CRC 和电机参数的存储格式保留。回退到旧固件后，板卡会恢复旧的 `192.168.11.2` 默认地址，应逐板隔离接入。现有 `SetNetwork` 仍可通过 USB CDC 在待机时临时配置，可用来调试通道 `0` 的板卡。
+
+将 USB 读到的六个序列号分别填入 `boards.json`。键为字符串 `"1"` 至 `"6"`，值为对应的 12 位十六进制序列号字符串。六块一起上电后，在 `Firmware` 目录执行：
+
+```powershell
+python -B Rehab/scripts/training_client.py boards.json --seconds 600
+```
+
+脚本并行连接六路，逐路验证通道和序列号，并每秒读一次状态。任何一路失败都会使脚本返回非零。流程只发送查询。Windows 可用 `Get-NetNeighbor -AddressFamily IPv4` 核对 `.21–.26` 对应六个独立 MAC，末字节应为 `01–06`。整组断电重启后复跑，再逐路验证实际训练控制与断线保护。上位机可通过 `six_motor_clients(serial_numbers)` 取得以整数通道号为键的六个独立客户端，再对明确选中的客户端调用训练方法。
+
+### 单路训练操作
+
 在同一个 odrivetool `In [...]`：
 
 ```python
 import runpy
 api = runpy.run_path(r"D:\00-ODrive-text\ODrive-fw-0.5.6\Firmware\Rehab\scripts\training_client.py")
-c = api["TrainingClient"]().connect()
+c = api["TrainingClient"](
+    "192.168.11.21", expected_identity=(1, dev0.serial_number)
+).connect()
 print(c.status())
 print(c.diagnostics())
 ```
@@ -103,7 +130,7 @@ print("native owner:", r.owner)
 
 ## 协议与验证边界
 
-命令 1～21 恢复原能力；22～26 保持 Unsupported。Hello 接口标识 0x1201 不表示 PCB 版本；实际 PCB 由 Fibre board_revision=0x1301 确认。Status=64 字节，Diagnostics=4 字节结果码+63个uint32，旧采样/ISR统计槽仍为保留值。已恢复训练状态、控制权、力值、长度/速度和统计字段。配置版本保持 0x1301。
+命令 1～21 沿用现有格式，22～26 保持 Unsupported。V1.3 命令 27（`GetIdentity`）在 Hello 后接受空负载，成功响应为 4 字节结果码、4 字节通道号和 8 字节 MCU 序列号，均为小端。Hello 接口标识 0x1201 不表示 PCB 版本，实际 PCB 由 Fibre board_revision=0x1301 确认。Status=64 字节，Diagnostics=4 字节结果码+63 个 uint32，旧采样/ISR 统计槽仍为保留值。配置版本保持 0x1301。
 
 验证入口：
 

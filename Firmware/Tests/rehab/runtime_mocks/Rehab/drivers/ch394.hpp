@@ -5,6 +5,9 @@ namespace rehab { namespace drivers {
 struct NetworkConfig {
     uint8_t ip[4]{}, gateway[4]{}, netmask[4]{};
     uint16_t port=39400;
+#if defined(REHAB_V13)
+    uint8_t mac[6]{};
+#endif
 };
 class Ch394 {
 public:

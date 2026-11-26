@@ -1,16 +1,16 @@
 # V1.3 原生命令与基础外设
 
-默认构建为现有 `peripherals`：V1.3 单轴硬件适配、USB Fibre、Rehab基础协议、CH394网口、HX711和温度采集；应用与训练控制关闭。网络地址192.168.11.2/24、网关0、TCP端口39400，电脑沿用192.168.11.10。
+`peripherals` 配置包含 V1.3 单轴硬件适配、USB Fibre、Rehab 基础协议、CH394 网口、HX711 和温度采集，应用与训练控制关闭。网口按保存的通道号使用 `192.168.11.21–26/24` 和 TCP `39400`。通道设置步骤见[六块板烧录同一个镜像](v13_training.md#六块板烧录同一个镜像)。默认构建为 `full`，需要 `peripherals` 时显式指定该配置。
 
 在Firmware目录执行：
 
 ```text
-make
-make flash-check
-make flash
+python -B Rehab/scripts/project.py build --profile peripherals
+python -B Rehab/scripts/project.py check --profile peripherals
+python -B Rehab/scripts/project.py flash --profile peripherals
 ```
 
-`flash-check`只构建并检查固件，不启动烧录器。`make flash`写入`build/rehab/v13/peripherals/ODriveFirmware.elf`并校验。默认固件具备原生命令使能能力，启动保持IDLE，不自动校准或运动。需要明确构建锁定full时使用`python -B Rehab/scripts/project.py build --profile full`。原板入口仍为`make -f Makefile`，不能将原板固件烧到V1.3。
+`check` 校验已构建的固件。`flash` 构建、烧录并回读校验 `build/rehab/v13/peripherals/ODriveFirmware.elf`。固件具备原生命令使能能力，启动保持 IDLE。原板构建入口仍为 `make -f Makefile`。
 
 台架阶段许可、台架CLI及台架构建已退役。命令22～26不复用，返回Unsupported。后续电机测试直接在odrivetool `In [...]`窗口通过`dev0`原生接口进行。
 

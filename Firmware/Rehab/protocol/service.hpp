@@ -20,6 +20,7 @@ struct Hooks {
     // Framing/replay CRC work stays outside; legacy platforms leave these null.
     Result (*begin_mutation)(void*,uint16_t)=nullptr;
     void (*end_mutation)(void*)=nullptr;
+    DeviceIdentity (*identity)(void*)=nullptr;
 };
 class Service {
 public:

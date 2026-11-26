@@ -96,6 +96,8 @@ public:
     uint32_t get_network_mode_reg() const { return diagnostic_word(91); }
     uint32_t get_network_chip_config() const { return diagnostic_word(92); }
     uint32_t get_network_reg_page() const { return diagnostic_word(93); }
+    uint32_t get_network_slot() const { return network_slot(); }
+    bool set_network_slot(uint32_t slot) { return platform::set_network_slot(slot); }
 #endif
     float get_length_m() const { return diagnostic_float(0); }
     float get_speed_m_s() const { return diagnostic_float(1); }

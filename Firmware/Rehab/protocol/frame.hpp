@@ -10,7 +10,8 @@ enum class Command : uint16_t {
     Hello=1, Status=2, SetConfig=3, GetConfig=4, CommitConfig=5,
     Acquire=6, Release=7, Enable=8, Start=9, Pause=10, Resume=11,
     Stop=12, ClearFaults=13, Heartbeat=14, Tare=15, Calibrate=16,
-    Statistics=17, Diagnostics=18, SetNetwork=19, GetLog=20, Finish=21
+    Statistics=17, Diagnostics=18, SetNetwork=19, GetLog=20, Finish=21,
+    GetIdentity=27
 };
 // Removed test-control commands remain reserved; never reuse their wire IDs.
 constexpr uint16_t kRetiredCommandFirst=22, kRetiredCommandLast=26;
@@ -30,6 +31,15 @@ struct Writer {
     uint8_t* data; size_t capacity, size=0; bool valid=true;
     bool word(uint32_t v) { if (size+4>capacity) return valid=false; put32(data+size,v); size+=4; return true; }
     bool real(float v) { uint32_t bits; static_assert(sizeof(bits)==sizeof(v), "IEEE float required"); std::memcpy(&bits,&v,4); return word(bits); }
+};
+struct DeviceIdentity {
+    uint32_t slot;
+    uint64_t serial;
+    void write(Writer& w) const {
+        w.word(slot);
+        w.word(static_cast<uint32_t>(serial));
+        w.word(static_cast<uint32_t>(serial >> 32));
+    }
 };
 class Parser {
 public:

@@ -8,6 +8,9 @@ struct NetworkConfig {
     uint8_t gateway[4]{};
     uint8_t netmask[4]{};
     uint16_t port = 39400;
+#if defined(REHAB_V13)
+    uint8_t mac[6]{}; // First byte zero selects the chip's factory MAC.
+#endif
 };
 class Ch394 {
 public:

@@ -560,11 +560,18 @@ static void test_network() {
     common_regs[0x39] = 4; common_regs[0x2e] = 1;
     write_be16(socket_regs[0] + 0x20,4096);
     Ch394 chip{f.arbiter}; NetworkConfig config{{192,168,4,2},{192,168,4,1},{255,255,255,0},39400};
+#if defined(REHAB_V13)
+    const uint8_t mac[]{0x02,0x52,0x48,0,0,4};
+    std::memcpy(config.mac,mac,sizeof(mac));
+#endif
     CHECK(!chip.init(NetworkConfig{})); CHECK(chip.init(config));
     advance(chip,120);
     CHECK(chip.status().state == Ch394::State::Monitor && chip.status().errors == 0);
     CHECK(socket_regs[0][0x1e] == 4 && socket_regs[0][0x1f] == 4 && socket_regs[7][0x1e] == 0);
     CHECK(read_be16(socket_regs[0] + 4) == 39400 && common_regs[0xf] == 192 && common_regs[0x12] == 2);
+#if defined(REHAB_V13)
+    CHECK(std::memcmp(common_regs+9,mac,sizeof(mac))==0);
+#endif
     socket_regs[0][3] = 0x17; advance(chip,4); CHECK(chip.connected());
     network_rx[4094] = 'A'; network_rx[4095] = 'B'; network_rx[0] = 'C'; network_rx[1] = 'D';
     rx_consumed_pointer = 4094;
@@ -597,6 +604,20 @@ static void prepare_network_snapshot() {
     std::memset(common_regs,0,sizeof(common_regs));
     std::memset(socket_regs,0,sizeof(socket_regs));
     common_regs[0x39]=6;common_regs[0x2e]=0xb9;
+}
+static void test_network_mac_readback_before_ip() {
+    using namespace rehab::drivers;
+    Fixture f;prepare_network_snapshot();
+    Ch394 chip{f.arbiter};
+    const NetworkConfig config{{192,168,11,24},{0,0,0,0},{255,255,255,0},39400,
+                               {0x02,0x52,0x48,0,0,4}};
+    CHECK(chip.init(config));
+    for (unsigned i=0; i<120 && !common_regs[9]; ++i) advance(chip,1);
+    CHECK(common_regs[9]==2 && common_regs[0xf]==0 && socket_regs[0][3]==0);
+    common_regs[9]^=2; // Simulate a bad MAC register readback.
+    advance(chip,1);
+    CHECK(chip.status().last_error==Ch394::Error::RegisterCheck);
+    CHECK(common_regs[0xf]==0 && socket_regs[0][3]==0);
 }
 static void wait_snapshot(rehab::drivers::Ch394& chip) {
     for(unsigned i=0;i<2500 && !chip.status().timeout.sequence;++i)advance(chip,1);
@@ -742,6 +763,7 @@ int main() {
     test_helpers(); test_arbiter(); test_dual_spi(); test_hx711(); test_network();
 #if defined(REHAB_V13)
     test_network_wait_link();
+    test_network_mac_readback_before_ip();
     test_network_timeout_snapshot();
 #endif
     std::printf("driver model tests: %u checks passed (actual arbiter/HX711/CH394 sources)\n", checks);

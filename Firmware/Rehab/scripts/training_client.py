@@ -2,7 +2,8 @@
 
 In odrivetool: ns = runpy.run_path('.../training_client.py')
 c = ns['TrainingClient']().connect(); c.status(); c.diagnostics()
-Connecting sends only Hello. Acquire, configure, enable and start separately.
+Connecting sends only Hello and, when configured, GetIdentity.
+Acquire, configure, enable and start separately.
 finish() requests a normal finish; release() relinquishes the lease explicitly.
 close()/context exit only disconnect: firmware stops and retains an owned lease.
 After any error inspect last_error and reconnect explicitly; nothing is retried.
@@ -10,6 +11,7 @@ After any error inspect last_error and reconnect explicitly; nothing is retried.
 
 import ipaddress
 import math
+import re
 import socket
 import struct
 import threading
@@ -40,6 +42,7 @@ class Command(IntEnum):
     SET_NETWORK = 19
     GET_LOG = 20
     FINISH = 21
+    GET_IDENTITY = 27
 
 
 class Mode(IntEnum):
@@ -110,13 +113,14 @@ class TrainingClient:
     """
 
     def __init__(self, host='192.168.11.2', port=39400, timeout=0.2,
-                 heartbeat_interval=0.05):
+                 heartbeat_interval=0.05, *, expected_identity=None):
         if not math.isfinite(timeout) or not 0 < timeout <= 2:
             raise ValueError('timeout must be in (0, 2] seconds')
         if not math.isfinite(heartbeat_interval) or not 0 < heartbeat_interval < 0.25:
             raise ValueError('heartbeat_interval must be in (0, 0.25) seconds')
         self.host, self.port = host, port
         self.timeout, self.heartbeat_interval = timeout, heartbeat_interval
+        self.expected_identity = expected_identity
         self._lock = threading.RLock()
         self._socket = None
         self._session = self._sequence = 0
@@ -169,6 +173,11 @@ class TrainingClient:
                 self._sequence = 0
                 self._call(Command.HELLO, size=12,
                            decode=lambda b: struct.unpack('<III', b))
+                if self.expected_identity is not None:
+                    identity = self.get_identity()
+                    if identity != self.expected_identity:
+                        raise ProtocolError(
+                            f'board identity {identity!r} differs from {self.expected_identity!r}')
                 self.last_error = None
                 return self
             except Exception as exc:
@@ -294,6 +303,11 @@ class TrainingClient:
         return self._call(Command.STATUS, size=60,
                           decode=lambda b: dict(zip(names, struct.unpack('<8I4f3I', b))))
 
+    def get_identity(self):
+        """Return (active slot, MCU serial number), both as integers."""
+        return self._call(Command.GET_IDENTITY, size=12,
+                          decode=lambda body: struct.unpack('<IQ', body))
+
     def diagnostics(self):
         """Return all 63 words in firmware diagnostic-index order."""
         return self._call(Command.DIAGNOSTICS, size=252,
@@ -363,3 +377,66 @@ class TrainingClient:
         if type(port) is not int or not 1 <= port <= 65535:
             raise ValueError('port must be 1..65535')
         return self._call(Command.SET_NETWORK, payload + struct.pack('<H', port))
+
+
+def six_motor_clients(serial_numbers):
+    """Build six disconnected clients from a mapping of slot strings to USB serials."""
+    slots = tuple(str(slot) for slot in range(1, 7))
+    if set(serial_numbers) != set(slots):
+        raise ValueError('expected slots "1" through "6"')
+    serials = [serial_numbers[slot] for slot in slots]
+    if any(not isinstance(serial, str) or not re.fullmatch(r'[0-9a-fA-F]{12}', serial)
+           for serial in serials):
+        raise ValueError('expected a 12-digit hexadecimal USB serial for each slot')
+    serials = [int(serial, 16) for serial in serials]
+    if len(set(serials)) != len(slots):
+        raise ValueError('board serial numbers must be distinct')
+    return {
+        slot: TrainingClient(f'192.168.11.{20 + slot}', expected_identity=(slot, serial))
+        for slot, serial in enumerate(serials, 1)
+    }
+
+
+def _main():
+    import argparse
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+
+    parser = argparse.ArgumentParser(description='Read-only TCP check for six Rehab motor boards.')
+    parser.add_argument('boards', type=Path, help='JSON mapping of slots 1–6 to USB serial numbers')
+    parser.add_argument('--seconds', type=int, default=0, help='poll once per second for this duration')
+    args = parser.parse_args()
+    if args.seconds < 0:
+        parser.error('--seconds must be nonnegative')
+    try:
+        clients = six_motor_clients(json.loads(args.boards.read_text(encoding='utf-8-sig')))
+    except (OSError, ValueError, TypeError) as exc:
+        parser.error(str(exc))
+
+    def probe(item):
+        slot, client = item
+        end = time.monotonic() + args.seconds
+        count = 0
+        try:
+            with client:
+                while True:
+                    client.status()
+                    count += 1
+                    remaining = end - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(1, remaining))
+            return True, f'Channel {slot} {client.host}: {count} successful status queries'
+        except (ClientError, OSError) as exc:
+            return False, f'Channel {slot} {client.host}: {exc}'
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(probe, clients.items()))
+    for _, message in results:
+        print(message)
+    return 0 if all(ok for ok, _ in results) else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(_main())

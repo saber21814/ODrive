@@ -125,7 +125,8 @@ interval; <=5 MHz satisfies the datasheet's byte-spacing exception.
 
 Reset low lasts at least 1 ms; the driver waits 40 ms after release before SPI.
 The documented maximum is 19 ms following reset and 35 ms following power-up.
-Factory MAC is preserved. Unused sockets receive zero buffer space before
+Unprovisioned boards and V1.2 use the factory MAC. A provisioned V1.3 board
+writes and verifies the slot MAC before setting its IPv4 address. Unused sockets receive zero buffer space before
 socket 0 is enlarged to 4 KiB TX and 4 KiB RX. IP/gateway/netmask and the IPv4
 mode/buffer configuration are read back. Socket 0 opens in TCP server mode on
 the configured port (default 39400).

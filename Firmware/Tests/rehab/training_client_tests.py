@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 
 
 CLIENT_PATH = Path(__file__).resolve().parents[2] / 'Rehab/scripts/training_client.py'
@@ -36,8 +37,9 @@ def receive(sock, n):
 
 
 class FakeServer:
-    def __init__(self, hook=None, fragment=False):
+    def __init__(self, hook=None, fragment=False, identity=(1, 0x123456789abc)):
         self.hook, self.fragment = hook, fragment
+        self.identity = identity
         self.requests, self.errors = [], []
         self.changed = threading.Condition()
         self.done = threading.Event()
@@ -97,6 +99,8 @@ class FakeServer:
     def body(self, cmd, payload):
         if cmd == C.HELLO:
             return struct.pack('<III', 1, 256, 0x1201)
+        if cmd == C.GET_IDENTITY:
+            return struct.pack('<IQ', *self.identity)
         if cmd == C.STATUS:
             return struct.pack('<8I4f3I', 0, 0, 0, 0, 1, 1, 1, 100,
                                0.5, 0.1, 12.5, 0.2, 0, 1, 1)
@@ -140,6 +144,38 @@ class ClientTests(unittest.TestCase):
         c = client.TrainingClient('127.0.0.1', server.port, **kwargs).connect()
         self.addCleanup(c.close)
         return c
+
+    def test_six_parallel_sessions_and_identity(self):
+        serials = {str(slot): f'{0x123456789ab0 + slot:012X}' for slot in range(1, 7)}
+        clients = client.six_motor_clients(serials)
+        servers = {}
+        for slot, device in clients.items():
+            self.assertEqual(device.host, f'192.168.11.{20 + slot}')
+            server = servers[slot] = self.server(identity=(slot, int(serials[str(slot)], 16)))
+            device.host, device.port = '127.0.0.1', server.port
+            device.timeout = 0.5
+            self.addCleanup(device.close)
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            list(pool.map(client.TrainingClient.connect, clients.values()))
+            for server in servers.values():
+                self.assertEqual([r[0] for r in server.requests], [C.HELLO, C.GET_IDENTITY])
+            list(pool.map(client.TrainingClient.acquire, clients.values()))
+            self.assertTrue(all(pool.map(lambda s: s.wait_for(C.HEARTBEAT, 2), servers.values())))
+            clients[1].close()
+            list(pool.map(client.TrainingClient.status, [clients[i] for i in range(2, 7)]))
+            self.assertTrue(all(pool.map(lambda s: s.wait_for(C.HEARTBEAT, 4), list(servers.values())[1:])))
+        self.assertTrue(all(not server.errors for server in servers.values()))
+        with self.assertRaises(ValueError):
+            client.six_motor_clients({**serials, '6': serials['1']})
+
+    def test_wrong_identity_closes_before_acquire(self):
+        server = self.server()
+        for identity in ((2, 0x123456789abc), (1, 0x123456789abd)):
+            device = client.TrainingClient('127.0.0.1', server.port, expected_identity=identity)
+            with self.assertRaises(client.ProtocolError):
+                device.connect()
+            self.assertFalse(device.connected or device.acquired)
+        self.assertEqual([r[0] for r in server.requests], [C.HELLO, C.GET_IDENTITY] * 2)
 
     def test_connect_observes_only_and_close_does_not_release(self):
         server = self.server()

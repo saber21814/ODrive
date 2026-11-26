@@ -201,6 +201,6 @@ static void observers_and_deadlines() {
     CHECK(std::isfinite(rp::limits.metres_per_encoder_turn) && rp::limits.metres_per_encoder_turn>0);
 }
 int main(){try{
-    test_preserve_parameters_and_boot();native_isolation();admission_and_exit();faults_and_sessions();old_generation();mutation_race_and_replay();observers_and_deadlines();
+    test_preserve_parameters_and_boot();test_network_slot_and_identity();native_isolation();admission_and_exit();faults_and_sessions();old_generation();mutation_race_and_replay();observers_and_deadlines();
     std::printf("PASS: %u V1.3 training/native integration checks\n",checks);
 }catch(const TestFailure&){return 1;}return 0;}

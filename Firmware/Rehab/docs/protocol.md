@@ -69,9 +69,10 @@ USB/UART/TCP 分别为端口0/1/2，各有独立会话、组帧器和去重缓�
 | 16 | Calibrate | known_force_n:float32 | 去皮后取得8个新的稳定加载样本，双点标定 |
 | 17 | Statistics | 无 | 见统计格式；未编译统计返回Unsupported |
 | 18 | Diagnostics | 无 | 63个uint32，见诊断格式 |
-| 19 | SetNetwork | IP[4],gateway[4],netmask[4],port:uint16，共14字节 | 待机无控制者时，异步接收静态IPv4配置；需查询网络状态 |
+| 19 | SetNetwork | IP[4],gateway[4],netmask[4],port:uint16，共14字节 | 待机无控制者时，异步接收临时静态 IPv4 配置；需查询网络状态 |
 | 20 | GetLog | 无 | uint32: found、HAL时间ms、code、value；取出最早一条；64条满时丢最早 |
 | 21 | Finish | 无 | 当前控制者正常结束，按变化率卸力，实际失能后Standby，随后Release |
+| 27 | GetIdentity | 无 | V1.3 只读，通道 `uint32`（0 表示未配置）和 MCU 序列号 `uint64` |
 
 准备体能测试使用 Enable/Ready → Start(Fitness)/采集 → 自动Finish/结束 → Statistics/结果流程。
 没有取得原机完整程序，不把该流程标为原机算法复现。

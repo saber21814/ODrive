@@ -21,6 +21,8 @@ MockRng mock_rng;
 uint32_t mock_primask = 0, mock_ipsr = 0, mock_flags_cleared = 0, mock_cycle_step = 1;
 Motor motors[1]; Controller controllers[1]; Encoder encoders[1]; Axis axes[1];
 ODrive odrv; MockThermistor fet_thermistors[1]; MockSpiArbiter ext_spi_arbiter;
+ConfigManager config_manager;
+uint64_t serial_number = 0x123456789abc;
 float vbus_voltage = 24;
 osMessageQId usb_event_queue = reinterpret_cast<void*>(1), uart_event_queue = reinterpret_cast<void*>(2);
 static uint32_t mock_now_ms = 1;
@@ -97,6 +99,7 @@ static void reset_runtime() {
     rp::service=rw::PeripheralService(rp::hooks);
 #endif
     rp::pending_network={};rp::network_revision=rp::network_seen=0;
+    config_manager=ConfigManager{};
     CriticalSectionContext::before_enter=nullptr;
 }
 static void idle_native() {
@@ -131,8 +134,50 @@ static void test_preserve_parameters_and_boot() {
     CHECK(odrv.config_.dc_bus_undervoltage_trip_level==8 && odrv.config_.dc_bus_overvoltage_trip_level==0);
     CHECK(odrv.config_.dc_max_positive_current==INFINITY && odrv.config_.dc_max_negative_current==-0.01f);
     CHECK(odrv.config_.enable_brake_resistor && odrv.config_.brake_resistance==2.5f);
-    CHECK(rp::network_revision==1 && rp::pending_network.ip[0]==192 && rp::pending_network.ip[2]==11 && rp::pending_network.ip[3]==2);
-    CHECK(rp::pending_network.port==39400);
+    CHECK(rp::network_slot()==0 && rp::network_revision==0);
+}
+static void test_network_slot_and_identity() {
+    reset_runtime();idle_native();
+    CHECK(!rp::set_network_slot(7));
+    motors[0].is_armed_=true;
+    CHECK(!rp::set_network_slot(3));
+    idle_native();
+    axes[0].requested_state_=Axis::AXIS_STATE_CLOSED_LOOP_CONTROL;
+    CHECK(!rp::set_network_slot(3));
+    idle_native();
+#if REHAB_ENABLE_APPLICATION
+    rp::owner_session=42;
+    CHECK(!rp::set_network_slot(3));
+    rp::owner_session=0;
+#endif
+    for (uint32_t slot=1; slot<=6; ++slot) {
+        reset_runtime();idle_native();
+        CHECK(rp::set_network_slot(slot));
+        odrv.user_config_loaded_=1;
+        rp::early_init();
+        CHECK(rp::network_slot()==slot && rp::network_revision==1);
+        CHECK(rp::pending_network.ip[3]==20+slot && rp::pending_network.port==39400);
+        CHECK(rp::pending_network.mac[0]==2 && rp::pending_network.mac[5]==slot);
+        rw::Frame hello,response;
+        hello.command=uint16_t(rw::Command::Hello);
+        rp::handle_frame(2,hello,response);
+        CHECK(response.session!=0);
+        rw::Frame identity;
+        identity.command=uint16_t(rw::Command::GetIdentity);
+        identity.session=response.session;identity.sequence=1;
+        rp::handle_frame(2,identity,response);
+        CHECK(response.length==16 && rw::u32(response.payload)==0);
+        CHECK(rw::u32(response.payload+4)==slot);
+        CHECK(rw::u32(response.payload+8)==uint32_t(serial_number));
+        CHECK(rw::u32(response.payload+12)==uint32_t(serial_number>>32));
+        idle_native();
+        CHECK(rp::set_network_slot(0) && rp::network_slot()==slot);
+    }
+    reset_runtime();
+    CHECK(config_manager.set_network_slot(6,serial_number+1));
+    odrv.user_config_loaded_=1;
+    rp::early_init();
+    CHECK(rp::network_slot()==0 && rp::network_revision==0);
 }
 static uint32_t result_code(const rw::Frame& frame) { return rw::u32(frame.payload); }
 static std::vector<rw::Frame> replies(unsigned port) {
@@ -166,9 +211,10 @@ static void test_queue_boundaries() {
     std::memcpy(queued.frame.payload,cfg,14);queued.received_us=rp::now_us();
     queued.fault_generation=rp::fault_generation;queued.transport_generation=rp::transport_generation[0];
     CHECK(rp::commands.push(queued));const auto rev=rp::network_revision;
+    const auto old_ip = rp::pending_network.ip[3];
     rp::trip(rp::FaultStop);rp::service_transports();auto stale=replies(0);
     CHECK(stale.size()==1 && result_code(stale[0])==uint32_t(Result::Stale));
-    CHECK(rp::network_revision==rev && rp::pending_network.ip[3]==2);
+    CHECK(rp::network_revision==rev && rp::pending_network.ip[3]==old_ip);
     // A transport disconnect discards its old queue, without stopping native control.
     idle_native();rp::native_clear_faults();queued.frame.sequence=4;
     queued.fault_generation=rp::fault_generation;CHECK(rp::commands.push(queued));
@@ -184,6 +230,7 @@ static void test_queue_boundaries() {
 int main() {
  try {
     test_preserve_parameters_and_boot();
+    test_network_slot_and_identity();
     test_queue_boundaries();
     reset_runtime();rp::early_init();idle_native();
     CHECK(stop_port==GPIOC && stop_pin==GPIO_PIN_4);

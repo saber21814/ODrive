@@ -17,7 +17,7 @@ Result begin_mutation(void*,uint16_t command) {
     switch(static_cast<wire::Command>(command)) {
         case wire::Command::Status:case wire::Command::GetConfig:
         case wire::Command::Statistics:case wire::Command::Diagnostics:
-        case wire::Command::GetLog:case wire::Command::Stop:
+        case wire::Command::GetIdentity:case wire::Command::GetLog:case wire::Command::Stop:
         case wire::Command::ClearFaults:return Result::Ok;
         default:break;
     }

@@ -14,6 +14,7 @@ struct PeripheralHooks {
     uint32_t (*diagnostic)(void*,unsigned)=nullptr;
     PeripheralResult (*network)(void*,const uint8_t*,size_t)=nullptr;
     void (*stop)(void*)=nullptr;
+    DeviceIdentity (*identity)(void*)=nullptr;
 };
 
 // Owned by the peripheral service task. Transport callbacks only enqueue bytes;

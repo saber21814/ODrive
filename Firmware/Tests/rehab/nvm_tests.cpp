@@ -197,6 +197,53 @@ void test_interrupted_write() {
     CHECK(commits == 1 && committed == old_image);
     check_valid_load();
 }
+#if defined(REHAB_V13)
+void test_network_trailer() {
+    reset_storage();
+    committed = image_for_version(0x1301);
+    constexpr uint64_t serial = 0x0123456789ab;
+    auto load_slot = [](uint64_t board) {
+        ConfigManager reader;
+        First first{};
+        Second second{};
+        CHECK(reader.start_load() && reader.read(&first) && reader.read(&second));
+        CHECK(reader.finish_load(nullptr) && first == first_value && second == second_value);
+        return reader.network_slot(board);
+    };
+    auto write_slot = [&](uint32_t slot, bool interrupt) {
+        ConfigManager writer;
+        First first = first_value;
+        Second second = second_value;
+        CHECK(writer.set_network_slot(slot, serial));
+        CHECK(writer.prepare_store() && writer.write(&first) && writer.write(&second));
+        CHECK(writer.start_store(nullptr));
+        CHECK(pending.size() == image_size + (slot ? 16 : 0));
+        CHECK(writer.write(&first) && writer.write(&second));
+        if (interrupt) write_budget = 10; // base CRC and only a partial trailer
+        CHECK(writer.finish_store() == !interrupt);
+    };
+    CHECK(load_slot(serial) == 0);
+    write_slot(4, false);
+    const auto slot_four = committed;
+    CHECK(load_slot(serial) == 4 && load_slot(serial + 1) == 0);
+    const auto legacy = image_for_version(0x1301);
+    CHECK(std::equal(legacy.begin(), legacy.end(), committed.begin()));
+    write_slot(5, true);
+    power_cycle_mock();
+    CHECK(committed == slot_four && load_slot(serial) == 4);
+    for (size_t length = image_size; length < slot_four.size(); ++length) {
+        committed.assign(slot_four.begin(), slot_four.begin() + length);
+        CHECK(load_slot(serial) == 0);
+    }
+    for (size_t byte = image_size; byte < slot_four.size(); ++byte) {
+        committed = slot_four;
+        committed[byte] ^= 1;
+        CHECK(load_slot(serial) == 0);
+    }
+    write_slot(0, false);
+    CHECK(committed == legacy && load_slot(serial) == 0);
+}
+#endif
 } // namespace
 
 extern "C" {
@@ -219,6 +266,11 @@ int NVM_start_write(size_t length) {
 int NVM_write(size_t offset, uint8_t* data, size_t length) {
     ++writes;
     if (!writing || offset > pending.size() || length > pending.size() - offset) return -1;
+#if defined(REHAB_V13)
+    // The STM32 backend advances both offsets to write aligned uint32_t words.
+    if (offset == image_size && length == 16 &&
+            offset % alignof(uint32_t) != reinterpret_cast<uintptr_t>(data) % alignof(uint32_t)) return -1;
+#endif
     const size_t accepted = std::min(length, write_budget);
     std::memcpy(pending.data() + offset, data, accepted);
     std::fill(written.begin() + offset, written.begin() + offset + accepted, true);
@@ -240,6 +292,9 @@ int main() {
         {"all truncated images", test_every_truncated_image},
         {"payload and CRC corruption", test_corruption},
         {"interrupted write and commit boundary", test_interrupted_write},
+#if defined(REHAB_V13)
+        {"network trailer persistence and legacy compatibility", test_network_trailer},
+#endif
     };
     for (const auto& test : tests) {
         try { test.run(); std::printf("PASS %s\n", test.name); }

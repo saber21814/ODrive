@@ -391,3 +391,11 @@ Only paths in [v13_training_hash_delta.json](v13_training_hash_delta.json) regis
 Final verification: 49 host suites passed, 0 failed, 1 skipped (upstream native suite excluded by --quick). V1.3 integration 734 checks and client 16 tests passed. Original baseline, V1.2 full, V1.3 peripherals and V1.3 full ARM builds/resource checks all passed; final editor context is V1.3 full. Full flash load 367760 bytes, SRAM reserved 85812 bytes (45260 unreserved), CCM RTOS heap 65536 bytes. These are linked sizes, not live stack/heap or timing measurements.
 
 Full ELF SHA256: `61c84ee5a77a81cfb20a9613b716e73e58011097d06dc8cd8ad9f2ae37391a31`. Source SHA256: `f1d57e2d26218c26a7c2c5f00d1881351063860a2cce1e63c77e97ec61176918`. Detailed evidence: `build/rehab/tests/report.json`, `build/rehab/restore-build-verification.json`. No device operations performed.
+
+## Six-board Ethernet on FOCV2.3
+
+Independent review checked Fibre admission, wire and host identity, and the optional NVM trailer after the legacy CRC. Follow-up review confirmed that the trailer's source alignment matches the STM32 word-write alignment, and CH394Q verifies the slot MAC before publishing the IPv4 address. The reviewer verified the register offsets and SPI transfer format against the WCH CH394Q DS1 V1.2. Only modified, reviewed paths receive updated hashes. The archived baselines and native control algorithms retain their recorded hashes.
+
+Host verification uses modeled NVM, modeled CH394Q registers, and six localhost TCP servers. Six-board network commissioning and training/disconnect behavior on physical motors remain bench acceptance items.
+
+Verification on 2026-11-26 passed 49 host suites with one upstream suite skipped by quick mode. V1.3 full and peripherals built with ARM GCC 7.3.1 and passed resource and artifact checks. The full HEX SHA-256 is `125a4b1cd001df4ade82b8adee8ba90017b3caf02fa73f3149b659fec8db1d9a`. A USB Fibre check confirmed one connected V1.3 stage-6 board in IDLE, PWM unarmed, running firmware without the new slot endpoint. The host wired interfaces reported disconnected. No board was flashed or commanded to move.

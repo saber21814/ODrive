@@ -29,6 +29,11 @@ if a.board=='v13':
         'network_sn_sta','network_sn_port','network_phy_cfg','network_mode_reg',
         'network_chip_config','network_reg_page']
     attrs.update({n:{'type':'readonly uint32','c_getter':'get_'+n+'()'} for n in timeout_words})
+    attrs['network_slot']={'type':'readonly uint32','c_getter':'get_network_slot()'}
 intfs['RehabStatus']={'c_is_class':True,'attributes':attrs}
+if a.board=='v13':
+    intfs['RehabStatus']['functions']={
+        'set_network_slot':{'in':{'slot':'uint32'},'out':{'accepted':'bool'}},
+    }
 data['valuetypes']['ODrive.StreamProtocolType']['values']['Rehab']={'doc':'Exclusive framed rehabilitation protocol. No ASCII or stdout on this stream.'}
 pathlib.Path(a.output).write_text(yaml.safe_dump(data,sort_keys=False,allow_unicode=True),encoding='utf-8')

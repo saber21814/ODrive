@@ -63,6 +63,12 @@ void PeripheralService::handle(unsigned port,const Frame& in,Frame& out) {
 PeripheralResult PeripheralService::execute(const Frame& in,Frame& out) {
     const auto command=static_cast<Command>(in.command);
     Writer w{out.payload,sizeof(out.payload)};w.word(0);
+    if(command==Command::GetIdentity) {
+        if(!hooks_.identity)return PeripheralResult::Unsupported;
+        if(in.length)return PeripheralResult::InvalidConfig;
+        hooks_.identity(hooks_.ctx).write(w);
+        out.length=uint16_t(w.size);return PeripheralResult::Ok;
+    }
     if(command==Command::Status) {
         if(in.length)return PeripheralResult::InvalidConfig;
         // Legacy 64-byte layout: no training state, owner, calibrated force or

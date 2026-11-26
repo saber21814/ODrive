@@ -162,6 +162,7 @@ struct ODrive {
     void clear_errors();
 };
 extern ODrive odrv;
+extern uint64_t serial_number;
 struct MockThermistor { struct Config { float temp_limit_lower = 0, temp_limit_upper = 0; bool enabled=false; } config_; };
 extern MockThermistor fet_thermistors[1];
 struct MockSpiArbiter {

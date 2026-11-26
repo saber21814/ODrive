@@ -75,6 +75,12 @@ Result Service::execute(unsigned port,const Frame& in,Frame& out,uint32_t now,co
     // with no parameter parsing or motor side effects in any application profile.
     if(in.command>=kRetiredCommandFirst && in.command<=kRetiredCommandLast)
         return Result::Unsupported;
+    if(command==Command::GetIdentity) {
+        if(!hooks_.identity)return Result::Unsupported;
+        if(in.length)return Result::InvalidConfig;
+        hooks_.identity(hooks_.ctx).write(w);
+        out.length=uint16_t(w.size);return Result::Ok;
+    }
     if(command==Command::Status) {
         if(in.length)return Result::InvalidConfig;
         w.word(unsigned(s.state));w.word(unsigned(s.mode));w.word(s.faults);w.word(s.session);w.word(s.epoch);
