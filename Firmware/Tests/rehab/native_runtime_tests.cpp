@@ -86,6 +86,8 @@ static void reset_runtime() {
     axes[0].task_chain_.fill(Axis::AXIS_STATE_UNDEFINED);
     axes[0].current_state_=Axis::AXIS_STATE_IDLE;axes[0].requested_state_=Axis::AXIS_STATE_UNDEFINED;
     axes[0].watchdog_feeds=0;mock_gpio_c.IDR=GPIO_PIN_4;gate_ready=true;
+    axes[0].open_loop_controller_.total_distance_=0;
+    axes[0].last_drv_fault_=0;
     rp::latched=rp::fault_generation=rp::disconnect_bits=0;
     rp::commands={};rp::command_queue_full=rp::command_stale=0;
     rp::boundary_revision=0;rp::dispatching_command=false;rp::started=false;
@@ -94,6 +96,9 @@ static void reset_runtime() {
     rp::engine=rehab::Engine{};rp::feedback={};rp::published={};rp::target={};rp::limits={};
     rp::owner_session=rp::native_writers=rp::native_rejected=0;rp::owner_epoch=1;rp::owner_port=3;
     rp::training_modes_set=rp::native_clear_requested=false;rp::owner_heartbeat_us=0;
+#if REHAB_BENCH_TCP
+    rp::bench={};rp::bench_session=0;
+#endif
     rp::service.~Service();new (&rp::service) rw::Service(rp::engine,rp::hooks);
 #else
     rp::service=rw::PeripheralService(rp::hooks);

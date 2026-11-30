@@ -398,4 +398,18 @@ Independent review checked Fibre admission, wire and host identity, and the opti
 
 Host verification uses modeled NVM, modeled CH394Q registers, and six localhost TCP servers. Six-board network commissioning and training/disconnect behavior on physical motors remain bench acceptance items.
 
-Verification on 2026-11-26 passed 49 host suites with one upstream suite skipped by quick mode. V1.3 full and peripherals built with ARM GCC 7.3.1 and passed resource and artifact checks. The full HEX SHA-256 is `125a4b1cd001df4ade82b8adee8ba90017b3caf02fa73f3149b659fec8db1d9a`. A USB Fibre check confirmed one connected V1.3 stage-6 board in IDLE, PWM unarmed, running firmware without the new slot endpoint. The host wired interfaces reported disconnected. No board was flashed or commanded to move.
+Verification on 2026-11-26 passed 49 host suites with one upstream suite skipped by quick mode. V1.3 full and peripherals built with ARM GCC 7.3.1 and passed resource and artifact checks. The full HEX SHA-256 is `125a4b1cd001df4ade82b8adee8ba90017b3caf02fa73f3149b659fec8db1d9a`.
+
+First-board acceptance on 2026-11-26 matched the SWD UID to the USB serial and verified 369516 programmed bytes. After saving slot 1 and rebooting, USB reported slot 1, 15346 bytes of native configuration loaded as before provisioning, IDLE, and PWM unarmed. TCP at `192.168.11.21:39400` returned the expected identity and ten consecutive status responses. Windows ARP showed `02-52-48-00-00-01`. This test used one board and a software reboot. Cold power cycling, simultaneous six-board traffic, and motor tests remain pending. No motion commands were sent.
+
+Second-board acceptance matched USB and SWD serial `2065378F4247` and verified 369516 bytes of the same firmware. After saving slot 2 and rebooting, USB reported slot 2, 15346 bytes of loaded native configuration as before provisioning, IDLE, and PWM unarmed. TCP at `192.168.11.22:39400` returned the expected identity and ten status responses without faults. Windows ARP showed `02-52-48-00-00-02`. No motion commands were sent.
+
+### 2026-11-27 网口台架控制
+
+V1.3 `full` 在现有 TCP 协议追加台架状态、原生开环启停、心跳和清故障。独立复核覆盖了串行帧的响应校验、64 位电机故障码、会话重放、USB 和训练写入互斥、停机与武装竞争，以及失能后在待机状态恢复 RAM 参数。复核通过后更新本次修改涉及的 V1.3 审核哈希。原生电机控制代码和原有 Flash 配置格式保留。
+
+离线验收通过 899 项 `full` 集成断言、126 项 `peripherals` 断言和 20 项上位机回归测试。桌面界面通过 TCP 回环的连接、带方向启动和停止测试。短动和实际运动中的断线停机由用户暂缓。
+
+工程快速回归另通过 49 套，按快速模式跳过上游原生测试。最终 `full` 镜像通过 ARM 构建和资源检查，HEX SHA-256 为 `c0d1cdfeb8ed658280dd39365860f48179daec6e209ddb5799656e2d363a03c5`。
+
+第 1 块 `2064378F4247` 通过 SWD 烧录与镜像回读。烧录前后的 256 KiB 配置区逐字节一致。重启后通过 USB 读取到通道 1 和原有校准，`192.168.11.21:39400` 使用安装后的网口上位机后端连续回读 10 次，轴待机、PWM 未使能。此轮仅做只读验收。

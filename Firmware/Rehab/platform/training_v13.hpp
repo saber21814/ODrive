@@ -18,6 +18,9 @@ Result begin_mutation(void*,uint16_t command) {
         case wire::Command::Status:case wire::Command::GetConfig:
         case wire::Command::Statistics:case wire::Command::Diagnostics:
         case wire::Command::GetIdentity:case wire::Command::GetLog:case wire::Command::Stop:
+        case wire::Command::BenchStatus:case wire::Command::BenchStart:
+        case wire::Command::BenchHeartbeat:case wire::Command::BenchStop:
+        case wire::Command::BenchClearFaults:
         case wire::Command::ClearFaults:return Result::Ok;
         default:break;
     }
@@ -87,7 +90,7 @@ void clear_training_commands() {
 }
 Result take_control(void*,uint32_t session,const Feedback&) {
     CRITICAL_SECTION(){
-        if(owner_session || native_writers || !quiescent_axis())return Result::Busy;
+        if(owner_session || bench_owned() || native_writers || !quiescent_axis())return Result::Busy;
         if(dispatching_command && dispatch_fault_generation!=fault_generation)return Result::Stale;
         if(!native_training_compatible())return Result::InvalidConfig;
         saved_control_mode=axes[0].controller_.config_.control_mode;

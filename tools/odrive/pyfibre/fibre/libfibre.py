@@ -383,7 +383,7 @@ class RxStream():
         self.is_closed = False
 
     def _on_rx_completed(self, ctx, rx_stream, status, rx_end):
-        rx_start = cast(self._rx_buf, c_void_p).value
+        rx_start = addressof(self._rx_buf)
 
         n_read = rx_end - rx_start
         assert(n_read <= len(self._rx_buf))
@@ -416,7 +416,7 @@ class RxStream():
         """
         assert(self._future is None)
         self._future = future = self._libfibre.loop.create_future()
-        self._rx_buf = bytes(n_read)
+        self._rx_buf = create_string_buffer(n_read)
 
         libfibre_start_rx(self._rx_stream_handle,
             cast(self._rx_buf, c_char_p), len(self._rx_buf),
@@ -481,7 +481,9 @@ class Call(object):
         tx_end = c_void_p(0)
         rx_end = c_void_p(0)
 
-        rx_buf = b'\0' * self._rx_len
+        # The native call writes into this buffer. In particular, a one-byte
+        # bytes object can be shared with the serializer's encoded False value.
+        rx_buf = create_string_buffer(self._rx_len)
 
         call_id = insert_with_new_id(self._func._libfibre._calls, self)
 
@@ -501,7 +503,7 @@ class Call(object):
 
         n_written = tx_end - cast(self._tx_buf, c_void_p).value
         self._tx_buf = self._tx_buf[n_written:]
-        n_read = rx_end - cast(rx_buf, c_void_p).value
+        n_read = rx_end - addressof(rx_buf)
         rx_buf = rx_buf[:n_read]
 
         if status != kFibreOk:

@@ -200,7 +200,168 @@ static void observers_and_deadlines() {
     CHECK(rp::engine.configure(config)==Result::Ok);rp::training_publish();
     CHECK(std::isfinite(rp::limits.metres_per_encoder_turn) && rp::limits.metres_per_encoder_turn>0);
 }
+static uint32_t tcp_hello() {
+    ++mock_rng.DR;submit(2,rw::Command::Hello);
+    const auto out=replies(2);
+    CHECK(out.size()==1 && result_code(out[0])==0 && out[0].session);
+    return out[0].session;
+}
+
+static std::array<uint8_t,24> bench_payload(float velocity=5,float distance=5,uint32_t duration=2000) {
+    std::array<uint8_t,24> data{};
+    rw::Writer w{data.data(),data.size()};
+    w.real(velocity);w.real(distance);w.real(2.0f);w.real(25.0f);w.real(1.0f);w.word(duration);
+    return data;
+}
+
+static uint32_t boot_bench() {
+    boot();
+    odrv.config_.dc_bus_undervoltage_trip_level=12;
+    odrv.config_.dc_bus_overvoltage_trip_level=28;
+    return tcp_hello();
+}
+
+static uint32_t start_bench(uint32_t tcp,const std::array<uint8_t,24>& data=bench_payload()) {
+    const auto out=request(rw::Command::BenchStart,2,tcp,data.data(),uint16_t(data.size()));
+    CHECK(result_code(out)==0 && out.length==8 && rw::u32(out.payload+4));
+    return rw::u32(out.payload+4);
+}
+
+static void arm_bench() {
+    auto& a=axes[0];
+    CHECK(a.requested_state_==Axis::AXIS_STATE_LOCKIN_SPIN);
+    CHECK(rp::axis_request_allowed(Axis::AXIS_STATE_LOCKIN_SPIN) && !rp::motor_may_arm());
+    a.current_state_=Axis::AXIS_STATE_LOCKIN_SPIN;
+    a.requested_state_=Axis::AXIS_STATE_UNDEFINED;
+    CHECK(rp::motor_may_arm());
+    motors[0].is_armed_=true;
+    rp::fast_guard();
+}
+
+static void bench_start_finish_and_stop() {
+    const auto tcp=boot_bench();
+    auto& a=axes[0];
+    a.config_.general_lockin.current=0.8f;
+    a.config_.general_lockin.finish_on_enc_idx=true;
+    a.config_.watchdog_timeout=2.7f;
+    a.config_.enable_watchdog=false;
+    encoders[0].config_.direction=-1;
+    motors[0].error_=uint64_t{1}<<35;
+    auto status=request(rw::Command::BenchStatus,2,tcp);
+    CHECK(result_code(status)==0 && status.length==96 && rw::u32(status.payload+4)==0x1301);
+    CHECK(rw::u32(status.payload+8)==6 && rw::u32(status.payload+24)==UINT32_MAX);
+    CHECK(rw::u32(status.payload+76)==0 && rw::u32(status.payload+80)==8);
+    motors[0].error_=0;
+    CHECK(result_code(request(rw::Command::BenchStatus))==uint32_t(Result::Unsupported));
+    CHECK(result_code(request(rw::Command::BenchStop,2,tcp))==0);
+    for(const auto& data : {bench_payload(5,-5),bench_payload(451,5),
+            bench_payload(5,6001),bench_payload(5,5,500),bench_payload(NAN,5)}) {
+        CHECK(result_code(request(rw::Command::BenchStart,2,tcp,data.data(),24))==uint32_t(Result::InvalidConfig));
+    }
+    const auto data=bench_payload(-450,-6000,1350000);
+    {
+        rehab::NativeWriteGuard admitted;
+        CHECK(bool(admitted));
+        CHECK(result_code(request(rw::Command::BenchStart,2,tcp,data.data(),24))==uint32_t(Result::Busy));
+    }
+    const auto id=start_bench(tcp,data);
+    CHECK(!rehab::native_input_allowed() && !rp::axis_request_allowed(Axis::AXIS_STATE_MOTOR_CALIBRATION));
+    CHECK(a.config_.general_lockin.vel==-450 && a.config_.general_lockin.finish_distance==-6000);
+    CHECK(a.config_.general_lockin.finish_on_distance && !a.config_.general_lockin.finish_on_enc_idx);
+    CHECK(a.config_.enable_watchdog && a.config_.watchdog_timeout==1);
+    CHECK(result_code(request(rw::Command::Acquire))==uint32_t(Result::Busy));
+    rw::Frame hello;
+    hello.command=uint16_t(rw::Command::Hello);
+    rp::handle_frame(2,hello,status);
+    CHECK(result_code(status)==uint32_t(Result::Busy));
+    arm_bench();
+    a.open_loop_controller_.total_distance_=-6000.5f;
+    idle_native();rp::bench_update();
+    status=request(rw::Command::BenchStatus,2,tcp);
+    CHECK(rw::u32(status.payload+36)==0 && rw::u32(status.payload+40)==id &&
+          rw::u32(status.payload+44)==1 && rw::u32(status.payload+48)==0);
+    CHECK(rehab::native_input_allowed() && !a.config_.enable_watchdog && a.config_.watchdog_timeout==2.7f);
+    CHECK(a.config_.general_lockin.current==0.8f && a.config_.general_lockin.finish_on_enc_idx);
+
+    uint8_t beat[4]{};
+    rw::put32(beat,id);
+    CHECK(result_code(request(rw::Command::BenchHeartbeat,2,tcp,beat,4))==uint32_t(Result::InvalidState));
+    start_bench(tcp);
+    CHECK(result_code(request(rw::Command::BenchStop,2,tcp))==0);
+    CHECK(!rp::motor_may_arm() && !rp::latched && !motors[0].is_armed_);
+    CHECK(a.requested_state_==Axis::AXIS_STATE_IDLE && !rehab::native_input_allowed());
+    idle_native();rp::bench_update();
+    status=request(rw::Command::BenchStatus,2,tcp);
+    CHECK(rw::u32(status.payload+36)==0 && rw::u32(status.payload+44)==2 && rehab::native_input_allowed());
+}
+
+static void bench_expiry_and_races() {
+    auto tcp=boot_bench();
+    const auto data=bench_payload(5,5,3000);
+    const auto id=start_bench(tcp,data);
+    rw::Frame in,out;
+    in.command=uint16_t(rw::Command::BenchStart);in.session=tcp;in.sequence=sequence;in.length=24;
+    std::memcpy(in.payload,data.data(),24);
+    rp::handle_frame(2,in,out);
+    CHECK(result_code(out)==0 && rw::u32(out.payload+4)==id && axes[0].watchdog_feeds==1);
+    arm_bench();
+    rp::disconnected(0);rp::service_transports();
+    CHECK(motors[0].is_armed_);
+    uint8_t beat[4]{};rw::put32(beat,id);
+    mock_now_ms+=999;
+    CHECK(result_code(request(rw::Command::BenchHeartbeat,2,tcp,beat,4))==0);
+    const auto fed=axes[0].watchdog_feeds;
+    mock_now_ms+=600;
+    in.command=uint16_t(rw::Command::BenchHeartbeat);in.sequence=sequence;in.length=4;
+    std::memcpy(in.payload,beat,4);rp::handle_frame(2,in,out);
+    CHECK(result_code(out)==0 && axes[0].watchdog_feeds==fed);
+    mock_now_ms+=400;
+    rp::fast_guard();
+    CHECK(!motors[0].is_armed_ && (rp::latched & rehab::FaultHeartbeat));
+    CHECK(rp::bench.outcome==rp::BenchEnd::Heartbeat && !rp::motor_may_arm());
+    CHECK(result_code(request(rw::Command::BenchHeartbeat,2,tcp,beat,4))==uint32_t(Result::InvalidState));
+    CHECK(result_code(request(rw::Command::BenchClearFaults,2,tcp))==uint32_t(Result::Busy));
+    idle_native();rp::bench_update();
+    CHECK(result_code(request(rw::Command::BenchClearFaults,2,tcp))==0 && !rp::latched);
+    start_bench(tcp);arm_bench();
+    rp::disconnected(2);
+    CHECK(!motors[0].is_armed_ && rp::bench.outcome==rp::BenchEnd::Disconnect);
+    rp::service_transports();
+    mock_rng.DR=tcp;
+    submit(2,rw::Command::Hello);
+    const auto reused=replies(2);
+    CHECK(reused.size()==1 && !reused[0].session && result_code(reused[0])==uint32_t(Result::Inhibited));
+    idle_native();rp::bench_update();tcp=tcp_hello();
+    CHECK(result_code(request(rw::Command::BenchStop,2,tcp))==0 && rp::latched);
+    CHECK(result_code(request(rw::Command::BenchClearFaults,2,tcp))==0 && !rp::latched);
+    const auto deadline_id=start_bench(tcp,bench_payload(5,5,1450));arm_bench();
+    rw::put32(beat,deadline_id);
+    mock_now_ms+=900;
+    CHECK(result_code(request(rw::Command::BenchHeartbeat,2,tcp,beat,4))==0);
+    mock_now_ms+=550;rp::fast_guard();
+    CHECK(!motors[0].is_armed_ && rp::bench.outcome==rp::BenchEnd::Deadline);
+
+    tcp=boot_bench();start_bench(tcp);arm_bench();
+    mock_now_ms+=999;
+    axes[0].error_=Axis::ERROR_WATCHDOG_TIMER_EXPIRED;
+    motors[0].disarm();rp::fast_guard();
+    CHECK(rp::bench.outcome==rp::BenchEnd::Heartbeat && (rp::latched & rehab::FaultHeartbeat));
+
+    tcp=boot_bench();
+    in.command=uint16_t(rw::Command::BenchStart);in.session=tcp;in.sequence=++sequence;in.length=24;
+    std::memcpy(in.payload,data.data(),24);
+    rp::dispatching_command=true;rp::dispatch_port=2;rp::dispatch_epoch=rp::owner_epoch;
+    rp::dispatch_fault_generation=rp::fault_generation;rp::dispatch_transport_generation=rp::transport_generation[2];
+    CriticalSectionContext::before_enter=[]() {
+        CriticalSectionContext::before_enter=nullptr;rp::trip(rehab::FaultStop);
+    };
+    rp::service.handle(2,in,out,rp::now_us(),rp::feedback);
+    rp::dispatching_command=false;
+    CHECK(result_code(out)==uint32_t(Result::Stale) && !rp::bench_owned() && !motors[0].is_armed_);
+}
+
 int main(){try{
     test_preserve_parameters_and_boot();test_network_slot_and_identity();native_isolation();admission_and_exit();faults_and_sessions();old_generation();mutation_race_and_replay();observers_and_deadlines();
+    bench_start_finish_and_stop();bench_expiry_and_races();
     std::printf("PASS: %u V1.3 training/native integration checks\n",checks);
 }catch(const TestFailure&){return 1;}return 0;}

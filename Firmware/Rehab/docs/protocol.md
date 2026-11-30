@@ -253,3 +253,29 @@ Wire command IDs22..26 are reserved and return Unsupported after the normal sess
 The V1.3 peripherals build retains network, HX711, temperature and board diagnostics while application/training motion commands are unavailable. Native motor configuration, calibration and state requests use odrivetool/Fibre directly. Disconnecting a diagnostic TCP connection does not act as a native motor watchdog; configure the native watchdog explicitly when required. STOP handling and native fault protections remain independent of network queries.
 
 V1.3 uses configuration version0x1301. Former test-only0x13B1 configuration is rejected, as are original-board and V1.2 configuration images. Boot remains idle; motor parameters and protection thresholds are configured explicitly through native commands rather than hidden test defaults.
+
+### V1.3 网口台架控制
+
+V1.3 `full` 的 CH394 TCP 会话使用以下命令。按原有流程完成 Hello 和 GetIdentity，核对通道号与序列号，再请求 BenchStatus。多字节字段均为小端。成功响应先返回 32 位结果码，再携带表中的数据。其他传输返回 Unsupported。旧版 `full` 的未接管会话也可能返回 NotOwner。客户端遇到这两种旧版响应后可继续查询诊断。
+
+| ID | 命令 | 请求数据 | 成功响应数据 |
+|---:|---|---|---|
+| 28 | BenchStatus | 空 | 下表的 92 字节状态 |
+| 29 | BenchStart | 5 个 float32，依次为带符号的电角速度、带符号的电角位移、电流、电角加速度和电流斜坡时间，最后为 uint32 时限 | uint32 运行编号 |
+| 30 | BenchHeartbeat | uint32 运行编号 | 空 |
+| 31 | BenchStop | 空 | 空 |
+| 32 | BenchClearFaults | 空 | 空 |
+
+BenchStart 的单位依次为 rad/s、rad、A、rad/s²、s 和 ms。速度与位移方向一致。驱动将本段参数放入 RAM，通过原生状态 9 运行。网口客户端每 100 ms 发送本段心跳。运行期间链路断开或心跳达到 1 s 未更新时，驱动停止并报告原因。BenchStop 可停止当前网口会话的运行，也可确认空闲轴已待机。USB 或训练正在控制时，此命令返回 Busy。原有命令 12 保持锁存停机语义。
+
+BenchStatus 的成功数据格式为 `<5Ii6I4f2IQ3I`（Python struct）。
+
+| 顺序 | 类型 | 字段 |
+|---|---|---|
+| 1–5 | uint32 | 板版本、stage、当前轴状态、待处理轴请求、状态标志 |
+| 6 | int32 | 编码器方向 |
+| 7–12 | uint32 | 电机类型、训练已接管（0/1）、台架状态、运行编号、结束原因、平台锁存故障 |
+| 13–16 | float32 | 母线电压、欠压阈值、过压阈值、电机 `current_lim` |
+| 17–22 | uint32、uint32、uint64、uint32、uint32、uint32 | 系统、轴、电机、编码器、控制器、DRV 故障码 |
+
+状态标志位 0–5 依次表示电机已武装、已校准、驱动就绪、物理 STOP 已触发、硬件锁定、步进方向输入已启用或激活。台架状态 0–2 依次为待机、已接受启动或运行中、正在停止。结束原因 0–6 依次为无、正常完成、用户停止、断线、心跳超时、达到运行时限、板端故障。

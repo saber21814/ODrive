@@ -21,6 +21,8 @@ struct Hooks {
     Result (*begin_mutation)(void*,uint16_t)=nullptr;
     void (*end_mutation)(void*)=nullptr;
     DeviceIdentity (*identity)(void*)=nullptr;
+    Result (*bench)(void*,unsigned,const Frame&,Writer&)=nullptr;
+    bool (*bench_session_active)(void*,unsigned,uint32_t)=nullptr;
 };
 class Service {
 public:

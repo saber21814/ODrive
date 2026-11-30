@@ -1,4 +1,4 @@
-// V1.3 native-first runtime. Training only owns outputs after explicit Acquire.
+// V1.3 native-first runtime with explicit training and TCP bench ownership.
 #include "runtime.hpp"
 #if REHAB_ENABLE_APPLICATION
 #include "Rehab/protocol/service.hpp"
@@ -19,6 +19,8 @@
 #include <cstring>
 extern ConfigManager config_manager;
 
+#define REHAB_BENCH_TCP (REHAB_ENABLE_APPLICATION && REHAB_ENABLE_NETWORK && REHAB_STAGE == 6)
+
 namespace rehab { namespace platform {
 namespace {
 #if !REHAB_ENABLE_APPLICATION
@@ -37,6 +39,28 @@ unsigned dispatch_port=3;
 osThreadId safety_thread=nullptr;
 float fet_temp=NAN,aux_temp=NAN;
 bool started=false;
+#if REHAB_BENCH_TCP
+constexpr unsigned bench_port=2;
+constexpr uint32_t bench_heartbeat_ms=1000;
+enum class BenchPhase : uint32_t { Idle, Active, Stopping };
+enum class BenchEnd : uint32_t { None, Complete, Stopped, Disconnect, Heartbeat, Deadline, Fault };
+struct BenchRun {
+    BenchPhase phase=BenchPhase::Idle;
+    BenchEnd outcome=BenchEnd::None;
+    uint32_t id=0, started_ms=0, duration_ms=0, heartbeat_ms=0;
+    bool seen_armed=false, saved_watchdog=false;
+    float saved_watchdog_timeout=0;
+    Axis::LockinConfig_t saved_lockin{};
+} bench;
+uint32_t bench_session=0;
+#endif
+bool bench_owned() {
+#if REHAB_BENCH_TCP
+    return __atomic_load_n(&bench_session,__ATOMIC_ACQUIRE)!=0;
+#else
+    return false;
+#endif
+}
 template<size_t N> class SpscBytes {
 public:
     bool write(const uint8_t* src,size_t n,const uint32_t* revision=nullptr) {
@@ -102,6 +126,12 @@ void trip(uint32_t why,bool event=true) {
         const bool new_fault=bool(why&~latched);latched|=why;
         new_event=event || new_fault;
         if(new_event){++fault_generation;command_boundary();}
+#if REHAB_BENCH_TCP
+        if(bench.phase==BenchPhase::Active) {
+            bench.phase=BenchPhase::Stopping;
+            bench.outcome=BenchEnd::Fault;
+        }
+#endif
     }
     motors[0].disarm();
     // Once the axis has consumed IDLE, mirroring an existing latch must not
@@ -135,6 +165,9 @@ bool quiescent_axis() {
 #if REHAB_ENABLE_APPLICATION
 #include "training_v13.hpp"
 #endif
+#if REHAB_BENCH_TCP
+#include "bench_v13.hpp"
+#endif
 uint32_t new_session(void*) {
 #if REHAB_ENABLE_PROTOCOL
     // STM32F405 hardware RNG, clocked by the existing 48 MHz PLLQ. Never wait
@@ -167,7 +200,7 @@ Result set_network(void*,const uint8_t* bytes,size_t length) {
     if(!c.port || !c.ip[0] || c.ip[0]>=224 || c.ip[0]==127 || !mask || host_mask<=1 ||
        (host_mask&(host_mask+1u)) || !(ip&host_mask) || (ip&host_mask)==host_mask)return Result::InvalidConfig;
     CRITICAL_SECTION(){
-        if(!quiescent_axis())return Result::Busy;
+        if(!quiescent_axis() || bench_owned())return Result::Busy;
         if(dispatching_command && dispatch_fault_generation!=fault_generation)return Result::Stale;
         std::memcpy(c.mac,pending_network.mac,sizeof(c.mac));
         pending_network=c;++network_revision;
@@ -185,8 +218,13 @@ wire::Hooks hooks={nullptr,new_session,take_control,release_control,
         // Cached duplicates bypass command_log and cannot renew the lease.
         if(cmd==uint16_t(wire::Command::Heartbeat) && result==Result::Ok)owner_heartbeat_us=now_us();
         if(cmd!=uint16_t(wire::Command::Heartbeat) && cmd!=uint16_t(wire::Command::Status) &&
+           cmd!=uint16_t(wire::Command::BenchStatus) && cmd!=uint16_t(wire::Command::BenchHeartbeat) &&
            cmd!=uint16_t(wire::Command::GetIdentity))log(cmd,uint32_t(result));},
-    [](void*){trip(FaultStop);},begin_mutation,end_mutation,device_identity};
+    [](void*){trip(FaultStop);},begin_mutation,end_mutation,device_identity
+#if REHAB_BENCH_TCP
+    ,bench_command,bench_session_active
+#endif
+};
 wire::Service service(engine,hooks);
 #else
 wire::PeripheralHooks hooks={nullptr,new_session,
@@ -217,6 +255,9 @@ void safety_main(void*) {
         }
 #if REHAB_ENABLE_APPLICATION
         training_update(us);
+#endif
+#if REHAB_BENCH_TCP
+        bench_update();
 #endif
         service_transports();
 #if REHAB_ENABLE_APPLICATION
@@ -256,7 +297,7 @@ uint32_t network_slot() {
 
 bool set_network_slot(uint32_t slot) {
     CRITICAL_SECTION() {
-        if (!quiescent_axis()) return false;
+        if (!quiescent_axis() || bench_owned()) return false;
 #if REHAB_ENABLE_APPLICATION
         if (owner_session) return false;
 #endif
@@ -321,11 +362,22 @@ void fast_guard() {
 #if REHAB_ENABLE_APPLICATION
     if(owner_session && target.enable && !training_target_valid())trip(FaultTargetExpired,false);
 #endif
+#if REHAB_BENCH_TCP
+    if(bench_owned())bench_guard();
+#endif
 }
 #if REHAB_ENABLE_APPLICATION
 void control_hook() {training_control();}
 void post_controller_hook() {training_post_control();}
 bool motor_may_arm() {
+#if REHAB_BENCH_TCP
+    if(bench_owned()) {
+        CRITICAL_SECTION() {
+            return bench_start_allowed_now() && axes[0].current_state_==Axis::AXIS_STATE_LOCKIN_SPIN &&
+                axes[0].requested_state_==Axis::AXIS_STATE_UNDEFINED;
+        }
+    }
+#endif
     return hardware_ready() && (!owner_session || training_target_valid());
 }
 #else
@@ -338,7 +390,7 @@ void native_clear_faults() {
     CRITICAL_SECTION(){
         if(quiescent_axis() && !stop_asserted()) {
 #if REHAB_ENABLE_APPLICATION
-            if(owner_session)return;
+            if(owner_session || bench_owned())return;
             native_clear_requested=true;
 #endif
             latched=0;
@@ -349,6 +401,13 @@ bool axis_request_allowed(uint32_t state) {
     if(state==Axis::AXIS_STATE_IDLE || state==Axis::AXIS_STATE_UNDEFINED)return true;
 #if REHAB_ENABLE_APPLICATION
     if(owner_session && state!=Axis::AXIS_STATE_CLOSED_LOOP_CONTROL)return false;
+#endif
+#if REHAB_BENCH_TCP
+    if(bench_owned()) {
+        CRITICAL_SECTION() {
+            return state==Axis::AXIS_STATE_LOCKIN_SPIN && bench_start_allowed_now();
+        }
+    }
 #endif
     return motor_may_arm();
 }
@@ -381,6 +440,11 @@ void disconnected(unsigned port) {
     __atomic_add_fetch(&transport_generation[port],1,__ATOMIC_RELEASE);
 #endif
     __atomic_fetch_or(&disconnect_bits,1u<<port,__ATOMIC_RELEASE);
+#if REHAB_BENCH_TCP
+    if(port==bench_port && bench.phase==BenchPhase::Active) {
+        bench_stop_locked(BenchEnd::Disconnect,FaultHeartbeat);
+    }
+#endif
     }
 #if REHAB_ENABLE_APPLICATION
     // Stop the owner immediately; observer disconnects leave motion untouched.
@@ -418,7 +482,11 @@ void service_transports() {
             if(__atomic_load_n(&disconnect_bits,__ATOMIC_ACQUIRE)&(1u<<c.port))return;
             // STOP bypasses ordinary queue capacity/budget, but never the
             // Service's session, payload and replay validation.
-            if(frame.command==uint16_t(wire::Command::Stop)) {
+            if(frame.command==uint16_t(wire::Command::Stop)
+#if REHAB_BENCH_TCP
+               || (c.port==bench_port && frame.command==uint16_t(wire::Command::BenchStop))
+#endif
+            ) {
                 handle_frame(c.port,frame,response);
                 c.reply(c.port,c.generation,response);return;
             }
@@ -566,13 +634,15 @@ namespace rehab {
 #if REHAB_ENABLE_APPLICATION
 bool begin_native_write() {
     CRITICAL_SECTION(){
-        if(platform::owner_session){++platform::native_rejected;return false;}
+        if(platform::owner_session || platform::bench_owned()){++platform::native_rejected;return false;}
         ++platform::native_writers;return true;
     }
     return false;
 }
 void end_native_write(){CRITICAL_SECTION(){if(platform::native_writers)--platform::native_writers;}}
-bool native_input_allowed(){return __atomic_load_n(&platform::owner_session,__ATOMIC_ACQUIRE)==0;}
+bool native_input_allowed(){
+    return __atomic_load_n(&platform::owner_session,__ATOMIC_ACQUIRE)==0 && !platform::bench_owned();
+}
 bool native_stop_property(const void* object,const void* value,size_t length) {
     if(!native_input_allowed() && object==&axes[0].requested_state_ && length==sizeof(axes[0].requested_state_)) {
         uint32_t state=0;std::memcpy(&state,value,length);

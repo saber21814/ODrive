@@ -117,6 +117,7 @@ struct Axis {
         AXIS_STATE_STARTUP_SEQUENCE = 2, AXIS_STATE_FULL_CALIBRATION_SEQUENCE = 3,
         AXIS_STATE_MOTOR_CALIBRATION = 4, AXIS_STATE_ENCODER_OFFSET_CALIBRATION=7, AXIS_STATE_CLOSED_LOOP_CONTROL = 8,
         AXIS_STATE_LOCKIN_SPIN=9 };
+    static constexpr uint32_t ERROR_WATCHDOG_TIMER_EXPIRED=1u<<11;
     struct LockinConfig_t {
         float current=10.0f, ramp_time=0.4f, ramp_distance=3.14159265358979323846f;
         float accel=20.0f, vel=40.0f, finish_distance=100.0f;
@@ -139,10 +140,12 @@ struct Axis {
     Motor& motor_ = motors[0];
     Encoder& encoder_ = encoders[0];
     Controller& controller_ = controllers[0];
+    struct OpenLoopController { MockOutputPort<float> total_distance_; } open_loop_controller_;
     std::array<AxisState,10> task_chain_{AXIS_STATE_IDLE};
     AxisState& current_state_ = task_chain_[0];
     AxisState requested_state_ = AXIS_STATE_UNDEFINED;
     bool step_dir_active_ = false;
+    uint32_t last_drv_fault_ = 0;
     unsigned watchdog_feeds = 0;
     void watchdog_feed() { ++watchdog_feeds; }
 };

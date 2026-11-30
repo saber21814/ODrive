@@ -34,11 +34,15 @@ void Service::handle(unsigned port,const Frame& in,Frame& out,uint32_t now,const
     auto& connection=connections_[port];
     if(in.command==uint16_t(Command::Hello)) {
         if(in.length || in.session) result=Result::InvalidConfig;
-        else if(engine_.status().session && owner_transport_==port && connection.session) result=Result::Busy;
+        else if((engine_.status().session && owner_transport_==port && connection.session) ||
+                (hooks_.bench_session_active && hooks_.bench_session_active(hooks_.ctx,port,connection.session)))
+            result=Result::Busy;
         else {
             uint32_t session=hooks_.new_session?hooks_.new_session(hooks_.ctx):0;
             // Never reuse an active or disconnected lease's nonce.
-            if(session==engine_.status().session)session=0;
+            if(session==engine_.status().session ||
+               (hooks_.bench_session_active && hooks_.bench_session_active(hooks_.ctx,port,session)))
+                session=0;
             for(const auto& c:connections_)if(c.session==session)session=0;
             if(!session) result=Result::Inhibited;
             else {
@@ -75,6 +79,12 @@ Result Service::execute(unsigned port,const Frame& in,Frame& out,uint32_t now,co
     // with no parameter parsing or motor side effects in any application profile.
     if(in.command>=kRetiredCommandFirst && in.command<=kRetiredCommandLast)
         return Result::Unsupported;
+    if(is_bench_command(in.command)) {
+        if(!hooks_.bench)return Result::Unsupported;
+        const Result result=hooks_.bench(hooks_.ctx,port,in,w);
+        if(result==Result::Ok)out.length=uint16_t(w.size);
+        return result;
+    }
     if(command==Command::GetIdentity) {
         if(!hooks_.identity)return Result::Unsupported;
         if(in.length)return Result::InvalidConfig;
