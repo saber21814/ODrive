@@ -14,6 +14,7 @@ bool mutation_locked=false;
 Result begin_mutation(void*,uint16_t command) {
     // Queries, emergency stop, and clear use no broad interrupt exclusion.
     // Clear has its own two-phase fault-generation check around native clearing.
+    if(wire::is_platform_command(command))return Result::Ok;
     switch(static_cast<wire::Command>(command)) {
         case wire::Command::Status:case wire::Command::GetConfig:
         case wire::Command::Statistics:case wire::Command::Diagnostics:
@@ -90,7 +91,7 @@ void clear_training_commands() {
 }
 Result take_control(void*,uint32_t session,const Feedback&) {
     CRITICAL_SECTION(){
-        if(owner_session || bench_owned() || native_writers || !quiescent_axis())return Result::Busy;
+        if(owner_session || bench_owned() || stewart_owned() || native_writers || !quiescent_axis())return Result::Busy;
         if(dispatching_command && dispatch_fault_generation!=fault_generation)return Result::Stale;
         if(!native_training_compatible())return Result::InvalidConfig;
         saved_control_mode=axes[0].controller_.config_.control_mode;

@@ -46,7 +46,8 @@ extern MockRng mock_rng;
 template<typename T> struct MockOutputPort {
     std::optional<T> value = T{};
     std::optional<T> any() const { return value; }
-    std::optional<T> present() const { return value; }
+    bool fresh = true;
+    std::optional<T> present() const { return fresh ? value : std::nullopt; }
     MockOutputPort& operator=(T next) { value = next; return *this; }
     void reset() { value.reset(); }
 };
@@ -57,7 +58,8 @@ struct Controller {
         struct Anticogging { bool calib_anticogging = false, anticogging_enabled = false, pre_calibrated = false; } anticogging;
         ControlMode control_mode = CONTROL_MODE_POSITION_CONTROL;
         InputMode input_mode = INPUT_MODE_PASSTHROUGH;
-        bool enable_torque_mode_vel_limit = false, enable_overspeed_error=true;
+        bool enable_torque_mode_vel_limit = false, enable_overspeed_error=true, enable_vel_limit=true;
+        bool circular_setpoints=false;
         uint32_t load_encoder_axis = 0;
         Controller* parent = nullptr;
         float vel_limit=2, vel_limit_tolerance=1.2f, vel_ramp_rate=1, vel_integrator_limit=0;
@@ -134,7 +136,12 @@ struct Axis {
         LockinConfig_t general_lockin;
     } config_;
     using Config_t=Config;
-    struct Endstop { struct Config { bool enabled=false; } config_; } min_endstop_,max_endstop_;
+    struct Endstop {
+        struct Config { bool enabled=false; } config_;
+        bool active=false;
+        bool get_state() { return active; }
+    } min_endstop_,max_endstop_;
+    struct Homing { bool is_homed=false; } homing_;
     struct Brake { struct Config { uint32_t gpio_num=0; } config_; } mechanical_brake_;
     uint32_t error_=0;
     Motor& motor_ = motors[0];

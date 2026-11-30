@@ -1,0 +1,14 @@
+{
+  "commissioned": false,
+  "stop_and_hold_verified": false,
+  "following_error_mm": null,
+  "following_error_s": null,
+  "actuators": [
+    {"slot": 1, "serial": "", "verified": false},
+    {"slot": 2, "serial": "", "verified": false},
+    {"slot": 3, "serial": "", "verified": false},
+    {"slot": 4, "serial": "", "verified": false},
+    {"slot": 5, "serial": "", "verified": false},
+    {"slot": 6, "serial": "", "verified": false}
+  ]
+}

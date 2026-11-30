@@ -1,0 +1,88 @@
+{
+  "schema_version": 1,
+  "description": "400 mm platform: geometry confirmed; actuator joint-center limits NOT measured",
+  "hardware_notes": {
+    "base_diameter_mm": 400,
+    "motor": "24 V BLDC linear actuator",
+    "nominal_push_N": 200,
+    "advertised_stroke_mm": 200,
+    "reported_body_min_mm": 120,
+    "reported_body_max_mm": 305,
+    "universal_joint_external_length_mm_each": 50,
+    "length_conflict": "Body length span 185 mm differs from advertised stroke 200 mm and drawing stroke+105 mm. Measure assembled pivot centers. Do not add 2*50 mm."
+  },
+  "geometry": {
+    "median_radius_mm": 165,
+    "side_offset_mm": 50,
+    "base_medians_deg": [90, 210, 330],
+    "top_clockwise_rotation_deg": 60,
+    "top_for_base_one_based": [2, 3, 4, 5, 6, 1],
+    "base_joint_xyz_mm": null,
+    "top_joint_xyz_mm": null
+  },
+  "calibration": {
+    "joint_center_min_mm": null,
+    "joint_center_max_mm": null,
+    "home_height_mm": null,
+    "source": "UNMEASURED"
+  },
+  "demo": {
+    "joint_center_min_mm": 200,
+    "joint_center_max_mm": 385,
+    "notice": "ASSUMED assembled center distances for software demonstration only. Not derived from 50 mm joints and not physical limits."
+  },
+  "limits": {
+    "software_margin_mm": 10,
+    "max_speed_mm_s": 30,
+    "max_acceleration_mm_s2": 100,
+    "condition_warning": 100,
+    "condition_reject": 1000,
+    "joint_angles_verified": false,
+    "body_collisions_verified": false,
+    "performance_measured": false
+  },
+  "controller": {
+    "position_kp_s_inv": 5,
+    "tracking_trip_mm": 10,
+    "tracking_trip_persistence_s": 0.1,
+    "feedback_timeout_s": 0.05,
+    "stop_velocity_threshold_mm_s": 0.05,
+    "stop_settle_s": 0.1,
+    "stop_timeout_s": 5
+  },
+  "actuator": {
+    "command_delay_s": 0.04,
+    "velocity_time_constant_s": 0.08,
+    "minimum_effective_speed_mm_s": 1,
+    "backlash_mm": 0.2,
+    "speed_scale": [1, 1, 1, 1, 1, 1],
+    "parameter_source": "SYNTHETIC_UNTIL_SINGLE_ROD_TEST"
+  },
+  "feedback": {
+    "mode": "position",
+    "noise_std_mm": 0.01,
+    "quantization_mm": 0.02,
+    "fg_mm_per_count": 0.1,
+    "fg_startup_s": 0.08,
+    "fg_startup_mode": "suppress"
+  },
+  "simulation": {
+    "control_dt_s": 0.005,
+    "integration_dt_s": 0.001,
+    "seed": 20261110,
+    "fault_start_s": null
+  },
+  "ball": {
+    "measured": false,
+    "plate_radius_m": 0.19,
+    "contour_m": null,
+    "ball_radius_m": 0.0125,
+    "vision_uncertainty_m": 0.006,
+    "max_vision_age_s": 0.16,
+    "braking_m_s2": 0.32,
+    "max_tilt_deg": 5,
+    "speed_m_s": 0.06,
+    "circle_radius_m": 0.052,
+    "drag_s_inv": 0.28
+  }
+}

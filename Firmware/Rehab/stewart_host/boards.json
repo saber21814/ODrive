@@ -1,0 +1,10 @@
+{
+  "boards": [
+    {"slot": 1, "serial": ""},
+    {"slot": 2, "serial": ""},
+    {"slot": 3, "serial": ""},
+    {"slot": 4, "serial": ""},
+    {"slot": 5, "serial": ""},
+    {"slot": 6, "serial": ""}
+  ]
+}

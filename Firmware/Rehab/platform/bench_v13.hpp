@@ -125,7 +125,7 @@ Result bench_start(const wire::Frame& request,wire::Writer& reply) {
     uint32_t id=0;
     CRITICAL_SECTION() {
         if(!bench_dispatch_current())return Result::Stale;
-        if(bench_owned() || owner_session || native_writers || !quiescent_axis())return Result::Busy;
+        if(bench_owned() || stewart_owned() || owner_session || native_writers || !quiescent_axis())return Result::Busy;
         auto& a=axes[0];
         auto& m=motors[0];
         if(!hardware_ready() || !bench_voltage_ok() || !m.is_calibrated_ ||
@@ -175,7 +175,7 @@ Result bench_stop(const wire::Frame& request) {
     if(request.length)return Result::InvalidConfig;
     CRITICAL_SECTION() {
         if(!bench_dispatch_current())return Result::Stale;
-        if(owner_session)return Result::Busy;
+        if(owner_session || stewart_owned())return Result::Busy;
         if(bench_owned()) {
             if(bench_session!=request.session)return Result::NotOwner;
             bench_stop_locked(BenchEnd::Stopped);
@@ -190,7 +190,7 @@ Result bench_clear(const wire::Frame& request) {
     if(request.length)return Result::InvalidConfig;
     CRITICAL_SECTION() {
         if(!bench_dispatch_current())return Result::Stale;
-        if(bench_owned() || owner_session || native_writers || !quiescent_axis())return Result::Busy;
+        if(bench_owned() || stewart_owned() || owner_session || native_writers || !quiescent_axis())return Result::Busy;
         if(stop_asserted() || !board_access::gate_ready() || !bench_voltage_ok())return Result::Inhibited;
         // Native clear includes the existing brake-arm and platform-clear paths.
         odrv.clear_errors();

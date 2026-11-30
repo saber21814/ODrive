@@ -79,7 +79,7 @@ Result Service::execute(unsigned port,const Frame& in,Frame& out,uint32_t now,co
     // with no parameter parsing or motor side effects in any application profile.
     if(in.command>=kRetiredCommandFirst && in.command<=kRetiredCommandLast)
         return Result::Unsupported;
-    if(is_bench_command(in.command)) {
+    if(is_bench_command(in.command) || is_platform_command(in.command)) {
         if(!hooks_.bench)return Result::Unsupported;
         const Result result=hooks_.bench(hooks_.ctx,port,in,w);
         if(result==Result::Ok)out.length=uint16_t(w.size);

@@ -88,6 +88,7 @@ static void reset_runtime() {
     axes[0].watchdog_feeds=0;mock_gpio_c.IDR=GPIO_PIN_4;gate_ready=true;
     axes[0].open_loop_controller_.total_distance_=0;
     axes[0].last_drv_fault_=0;
+    axes[0].homing_={};axes[0].min_endstop_={};axes[0].max_endstop_={};
     rp::latched=rp::fault_generation=rp::disconnect_bits=0;
     rp::commands={};rp::command_queue_full=rp::command_stale=0;
     rp::boundary_revision=0;rp::dispatching_command=false;rp::started=false;
@@ -98,6 +99,7 @@ static void reset_runtime() {
     rp::training_modes_set=rp::native_clear_requested=false;rp::owner_heartbeat_us=0;
 #if REHAB_BENCH_TCP
     rp::bench={};rp::bench_session=0;
+    rp::stewart={};rp::stewart_session=0;
 #endif
     rp::service.~Service();new (&rp::service) rw::Service(rp::engine,rp::hooks);
 #else

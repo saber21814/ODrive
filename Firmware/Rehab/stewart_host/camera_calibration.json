@@ -1,0 +1,12 @@
+{
+  "calibrated": false,
+  "camera_index": 0,
+  "image_size": [640, 480],
+  "camera_matrix": null,
+  "distortion": null,
+  "ball_radius_m": null,
+  "markers_xy_m": {},
+  "hsv_lower": [4, 95, 90],
+  "hsv_upper": [28, 255, 255],
+  "ball_area_px": [24, 20000]
+}

@@ -360,8 +360,95 @@ static void bench_expiry_and_races() {
     CHECK(result_code(out)==uint32_t(Result::Stale) && !rp::bench_owned() && !motors[0].is_armed_);
 }
 
+static void stewart_position_group() {
+    const auto tcp=boot_bench();
+    rp::active_network_slot=3;
+    auto& a=axes[0];
+    a.min_endstop_.config_.enabled=a.max_endstop_.config_.enabled=true;
+    a.encoder_.pos_estimate_=20.0f;
+    a.encoder_.vel_estimate_=0.0f;
+    auto& controller=a.controller_;
+    controller.config_.control_mode=Controller::CONTROL_MODE_TORQUE_CONTROL;
+    controller.config_.input_mode=Controller::INPUT_MODE_TORQUE_RAMP;
+    controller.config_.enable_vel_limit=false;
+    const auto status_cmd=rw::Command::PlatformStatus;
+    const auto prepare_cmd=rw::Command::PlatformPrepare;
+    const auto enable_cmd=rw::Command::PlatformEnable;
+    const auto setpoint_cmd=rw::Command::PlatformSetpoint;
+    const auto stop_cmd=rw::Command::PlatformStop;
+    const auto release_cmd=rw::Command::PlatformRelease;
+    uint8_t prepare[32]{}, epoch[4]{}, target[20]{};
+    rw::Writer writer{prepare,sizeof(prepare)};
+    CHECK(writer.word(77) && writer.real(300) && writer.real(20) && writer.real(-2) &&
+          writer.real(250) && writer.real(400) && writer.real(4) && writer.real(100));
+    rw::put32(epoch,77);
+    CHECK(result_code(request(status_cmd))==uint32_t(Result::Unsupported));
+    CHECK(result_code(request(prepare_cmd,2,tcp,prepare,32))==uint32_t(Result::Inhibited));
+    a.homing_.is_homed=true;
+    a.max_endstop_.active=true;
+    CHECK(result_code(request(prepare_cmd,2,tcp,prepare,32))==uint32_t(Result::Inhibited));
+    a.max_endstop_.active=false;
+    a.encoder_.pos_estimate_.fresh=false;
+    CHECK(result_code(request(prepare_cmd,2,tcp,prepare,32))==uint32_t(Result::Inhibited));
+    a.encoder_.pos_estimate_.fresh=true;
+    CHECK(result_code(request(prepare_cmd,2,tcp,prepare,32))==0);
+    CHECK(rp::stewart.phase==rp::StewartPhase::Prepared && !motors[0].is_armed_);
+    CHECK(!rehab::native_input_allowed() && !rp::motor_may_arm());
+    CHECK(result_code(request(rw::Command::Acquire))==uint32_t(Result::Busy));
+    auto s=request(status_cmd,2,tcp);
+    CHECK(s.length==40 && rw::u32(s.payload+4)==1 && rw::u32(s.payload+12)==1 &&
+          rw::u32(s.payload+16)==77 && (rw::u32(s.payload+24)&31)==29);
+    CHECK(rp::bench_real(s.payload+32)==300 && rp::bench_real(s.payload+36)==0);
+    a.encoder_.vel_estimate_.fresh=false;
+    CHECK(!(rw::u32(request(status_cmd,2,tcp).payload+24)&1));
+    CHECK(result_code(request(enable_cmd,2,tcp,epoch,4))==uint32_t(Result::Inhibited));
+    a.encoder_.vel_estimate_.fresh=true;
+    CHECK(result_code(request(enable_cmd,2,tcp,epoch,4))==0 && controller.input_pos_==20);
+    CHECK(!rp::motor_may_arm());
+    a.current_state_=Axis::AXIS_STATE_CLOSED_LOOP_CONTROL;
+    a.requested_state_=Axis::AXIS_STATE_UNDEFINED;
+    CHECK(rp::motor_may_arm());
+    motors[0].is_armed_=true;
+    CHECK(result_code(request(release_cmd,2,tcp,epoch,4))==uint32_t(Result::Busy));
+    rw::Writer setpoint{target,sizeof(target)};
+    CHECK(setpoint.word(77) && setpoint.word(1) && setpoint.word(mock_now_ms+20) &&
+          setpoint.real(300.04f) && setpoint.real(1.0f));
+    CHECK(result_code(request(setpoint_cmd,2,tcp,target,20))==0);
+    CHECK(result_code(request(setpoint_cmd,2,tcp,target,20))==uint32_t(Result::Busy));
+    step(19);
+    CHECK(rp::stewart.applied.frame==0 && controller.input_pos_==20);
+    step(1);
+    CHECK(rp::stewart.applied.frame==1 && std::fabs(controller.input_pos_-19.98f)<0.0001f &&
+          controller.input_vel_==-0.5f);
+    CHECK(result_code(request(setpoint_cmd,2,tcp,target,20))==uint32_t(Result::Stale));
+    CHECK(result_code(request(stop_cmd,2,tcp,epoch,4))==0);
+    CHECK(!motors[0].is_armed_ && !rp::motor_may_arm());
+    CHECK(result_code(request(release_cmd,2,tcp,epoch,4))==uint32_t(Result::Busy));
+    idle_native();worker_once();
+    CHECK(controller.config_.control_mode==Controller::CONTROL_MODE_TORQUE_CONTROL &&
+          controller.config_.input_mode==Controller::INPUT_MODE_TORQUE_RAMP &&
+          !controller.config_.enable_vel_limit && !a.config_.enable_watchdog);
+    CHECK(result_code(request(release_cmd,2,tcp,epoch,4))==0 && rehab::native_input_allowed());
+    CHECK(!(rw::u32(request(status_cmd,2,tcp).payload+24)&1));
+
+    mock_now_ms=UINT32_MAX-12;
+    CHECK(result_code(request(prepare_cmd,2,tcp,prepare,32))==0);
+    CHECK(result_code(request(enable_cmd,2,tcp,epoch,4))==0);
+    a.current_state_=Axis::AXIS_STATE_CLOSED_LOOP_CONTROL;
+    a.requested_state_=Axis::AXIS_STATE_UNDEFINED;
+    motors[0].is_armed_=true;
+    rw::put32(target+8,mock_now_ms+20);
+    CHECK(result_code(request(setpoint_cmd,2,tcp,target,20))==0);
+    step(20);CHECK(rp::stewart.applied.frame==1);
+    step(199);CHECK(motors[0].is_armed_);
+    step(1);CHECK(!motors[0].is_armed_ && (rp::latched&rehab::FaultTargetExpired));
+    rp::disconnected(2);idle_native();worker_once();
+    CHECK(!rp::stewart_owned() && !a.config_.enable_watchdog);
+}
+
 int main(){try{
     test_preserve_parameters_and_boot();test_network_slot_and_identity();native_isolation();admission_and_exit();faults_and_sessions();old_generation();mutation_race_and_replay();observers_and_deadlines();
     bench_start_finish_and_stop();bench_expiry_and_races();
+    stewart_position_group();
     std::printf("PASS: %u V1.3 training/native integration checks\n",checks);
 }catch(const TestFailure&){return 1;}return 0;}

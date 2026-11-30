@@ -12,10 +12,15 @@ enum class Command : uint16_t {
     Stop=12, ClearFaults=13, Heartbeat=14, Tare=15, Calibrate=16,
     Statistics=17, Diagnostics=18, SetNetwork=19, GetLog=20, Finish=21,
     GetIdentity=27,
-    BenchStatus=28, BenchStart=29, BenchHeartbeat=30, BenchStop=31, BenchClearFaults=32
+    BenchStatus=28, BenchStart=29, BenchHeartbeat=30, BenchStop=31, BenchClearFaults=32,
+    PlatformStatus=33, PlatformPrepare=34, PlatformEnable=35, PlatformSetpoint=36,
+    PlatformStop=37, PlatformRelease=38
 };
 constexpr bool is_bench_command(uint16_t command) {
     return command >= uint16_t(Command::BenchStatus) && command <= uint16_t(Command::BenchClearFaults);
+}
+constexpr bool is_platform_command(uint16_t command) {
+    return command >= uint16_t(Command::PlatformStatus) && command <= uint16_t(Command::PlatformRelease);
 }
 // Removed test-control commands remain reserved; never reuse their wire IDs.
 constexpr uint16_t kRetiredCommandFirst=22, kRetiredCommandLast=26;

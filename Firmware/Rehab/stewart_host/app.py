@@ -1,0 +1,629 @@
+"""FOC-stewart Windows desktop control and simulation."""
+
+import argparse
+import math
+from pathlib import Path
+import sys
+import time
+import tkinter as tk
+from tkinter import ttk
+
+from vision import CameraWorker, read_imu
+
+
+APP_DIR = Path(__file__).resolve().parent
+VERSION = "FOC-stewart"
+BG, PANEL, INK, MUTED = "#e9eff3", "#ffffff", "#163142", "#526978"
+NAVY, TEAL, RED = "#142b38", "#096d68", "#ac3041"
+PATTERNS = {"定点稳球": "center", "小圆": "circle", "沿边绕行": "edge"}
+PHASES = {
+    "idle": "待机", "running": "运行中", "complete": "已完成", "stopping": "正在停止",
+    "stopped": "已停止", "fault": "故障", "connecting": "正在连接", "ready": "准备就绪",
+    "preparing": "准备中", "offline": "未连接", "readonly": "只读",
+}
+
+
+def number(text, label, allow_negative=False):
+    try:
+        value = float(text)
+    except ValueError:
+        raise ValueError(f"{label}须为有效数值") from None
+    if not math.isfinite(value) or value == 0 or (value < 0 and not allow_negative):
+        raise ValueError(f"{label}须为{'非零' if allow_negative else '正'}数")
+    return value
+
+
+def formatted(value, digits=2):
+    return "—" if value is None or not math.isfinite(value) else f"{value:.{digits}f}"
+
+
+class DesktopApp:
+    def __init__(self, root, args):
+        import stewart_motion as motion
+
+        self.motion = motion
+        self.root, self.args = root, args
+        self.platform_path = args.platform or motion.DEFAULT_CONFIG
+        self.config = motion.load_config(self.platform_path)
+        self.last_tick = time.monotonic()
+        self.last_draw = 0.0
+        self.simulation = None
+        self.live = self.link = self.camera = None
+        self.camera_sample = self.camera_frame = self.photo = None
+        self.pose = self.platform = self.fk_previous = None
+        self.pending = None
+        self.min_clearance = None
+        self.closing = False
+        self.imu = None
+        self.sample = {}
+        self.notice = tk.StringVar(value="")
+        self.summary = tk.StringVar()
+        self.status = tk.StringVar()
+        self.stat_vars = [tk.StringVar(value="—") for _ in range(4)]
+        self.view = tk.StringVar(value="仿真")
+        self.lift_mm = tk.StringVar(value="10")
+        self.lift_speed = tk.StringVar(value="10")
+        self.pattern = tk.StringVar(value="沿边绕行")
+        self.ball_speed = tk.StringVar(value="60")
+        self.radius = tk.StringVar(value="45")
+        self._window()
+        self._layout()
+        self._show_simulation()
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.update()
+
+    def _window(self):
+        self.root.title(f"六自由度平台版 · {VERSION}")
+        self.root.geometry("1180x760")
+        self.root.minsize(920, 665)
+        self.root.configure(bg=BG)
+        self.root.option_add("*Font", ("Microsoft YaHei UI", 10))
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+        style.configure("Panel.TFrame", background=PANEL)
+        style.configure("Workspace.TFrame", background=BG)
+        style.configure("Header.TFrame", background=NAVY)
+        style.configure("Title.TLabel", background=NAVY, foreground=PANEL, font=("Microsoft YaHei UI", 20, "bold"))
+        style.configure("Summary.TLabel", background=NAVY, foreground="#a9c9cf")
+        style.configure("Text.TLabel", background=PANEL, foreground=INK)
+        style.configure("Heading.TLabel", background=PANEL, foreground=INK, font=("Microsoft YaHei UI", 12, "bold"))
+        style.configure("Metric.TLabel", background=PANEL, foreground=TEAL, font=("Microsoft YaHei UI", 18, "bold"))
+        style.configure("Caption.TLabel", background=PANEL, foreground=MUTED)
+        style.configure("Footer.TLabel", background=BG, foreground=INK)
+        style.configure("TButton", padding=(12, 6))
+        style.configure("Start.TButton", background=TEAL, foreground=PANEL)
+        style.map("Start.TButton", background=[("disabled", "#dbe7e8"), ("active", "#087d77")],
+                  foreground=[("disabled", MUTED)])
+        style.configure("Stop.TButton", background=RED, foreground=PANEL)
+        style.map("Stop.TButton", background=[("active", "#c83b4b")])
+        style.configure("Treeview", background=PANEL, fieldbackground=PANEL, foreground=INK, rowheight=26)
+        style.configure("Treeview.Heading", background="#dfeaf0", foreground=INK, padding=(8, 5))
+
+    @staticmethod
+    def label(parent, title, *, style="Text.TLabel"):
+        return ttk.Label(parent, text=title, style=style)
+
+    def _layout(self):
+        header = ttk.Frame(self.root, style="Header.TFrame", padding=(24, 13))
+        header.pack(fill="x")
+        header.columnconfigure(0, weight=1)
+        self.label(header, "六自由度平台版", style="Title.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(header, textvariable=self.summary, style="Summary.TLabel").grid(row=1, column=0, sticky="w")
+        picker = ttk.Combobox(header, textvariable=self.view, values=("仿真", "实机网口"), state="readonly", width=11)
+        picker.grid(row=0, column=1, rowspan=2, padx=(0, 12))
+        picker.bind("<<ComboboxSelected>>", self.switch_view)
+        ttk.Button(header, text="全组停止", style="Stop.TButton", command=self.stop).grid(row=0, column=2, rowspan=2)
+
+        main = ttk.Frame(self.root, style="Workspace.TFrame", padding=(18, 12, 18, 8))
+        main.pack(fill="both", expand=True)
+        main.columnconfigure(0, weight=1)
+        main.columnconfigure(1, weight=1)
+        main.rowconfigure(0, weight=1)
+        self._display(main)
+        self._controls(main)
+        self._board_table(main)
+        ttk.Label(main, textvariable=self.notice, style="Footer.TLabel", wraplength=900).grid(
+            row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+
+    def _display(self, parent):
+        panel = ttk.Frame(parent, style="Panel.TFrame", padding=(12, 10))
+        panel.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        panel.rowconfigure(1, weight=1)
+        panel.columnconfigure(0, weight=1)
+        self.label(panel, "盘面视图", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
+        self.view_tabs = ttk.Notebook(panel)
+        self.view_tabs.grid(row=1, column=0, sticky="nsew", pady=(8, 0))
+        self.canvas = tk.Canvas(self.view_tabs, bg="#183340", bd=0, highlightthickness=0, width=460, height=222)
+        self.view_tabs.add(self.canvas, text="轨迹")
+        self.preview = ttk.Label(self.view_tabs, text="相机未连接", anchor="center", style="Caption.TLabel")
+        self.view_tabs.add(self.preview, text="相机画面")
+
+    def _controls(self, parent):
+        panel = ttk.Frame(parent, style="Panel.TFrame", padding=(13, 10))
+        panel.grid(row=0, column=1, sticky="nsew")
+        panel.columnconfigure(0, weight=1)
+        self.label(panel, "平台运行", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(panel, textvariable=self.status, style="Caption.TLabel", wraplength=370).grid(
+            row=1, column=0, sticky="w", pady=(5, 10))
+        metrics = ttk.Frame(panel, style="Panel.TFrame")
+        metrics.grid(row=2, column=0, sticky="ew", pady=(0, 12))
+        for column, caption in enumerate(("高度 mm", "横滚 °", "俯仰 °", "最小余量 mm")):
+            metrics.columnconfigure(column, weight=1)
+            self.label(metrics, caption, style="Caption.TLabel").grid(row=0, column=column, sticky="w")
+            ttk.Label(metrics, textvariable=self.stat_vars[column], style="Metric.TLabel").grid(
+                row=1, column=column, sticky="w", pady=(1, 0))
+        modes = ttk.Notebook(panel)
+        modes.grid(row=3, column=0, sticky="ew")
+        lift, ball = (ttk.Frame(modes, style="Panel.TFrame", padding=(9, 9)) for _ in range(2))
+        modes.add(lift, text="水平升降")
+        modes.add(ball, text="沿边滚球")
+        self._field(lift, 0, "升降位移 mm", self.lift_mm)
+        self._field(lift, 1, "升降速度 mm/s", self.lift_speed)
+        self.lift_button = ttk.Button(lift, text="开始升降", style="Start.TButton", command=lambda: self.start("lift"))
+        self.lift_button.grid(row=2, column=0, columnspan=2, sticky="w", pady=(7, 0))
+        self.label(ball, "路线").grid(row=0, column=0, sticky="w")
+        ttk.Combobox(ball, textvariable=self.pattern, values=tuple(PATTERNS),
+                     state="readonly", width=12).grid(row=0, column=1, sticky="w", padx=(10, 0))
+        self._field(ball, 1, "目标速度 mm/s", self.ball_speed)
+        self._field(ball, 2, "小圆半径 mm", self.radius)
+        self.ball_button = ttk.Button(ball, text="开始滚球", style="Start.TButton", command=lambda: self.start("ball"))
+        self.ball_button.grid(row=3, column=0, sticky="w", pady=(7, 0))
+        self.camera_button = ttk.Button(ball, text="连接相机", command=self.connect_camera)
+        self.camera_button.grid(row=3, column=1, sticky="w", padx=(10, 0), pady=(7, 0))
+
+    def _field(self, parent, row, label, variable):
+        self.label(parent, label).grid(row=row, column=0, sticky="w", pady=2)
+        ttk.Entry(parent, textvariable=variable, width=15).grid(row=row, column=1, sticky="w", padx=(10, 0), pady=2)
+
+    def _board_table(self, parent):
+        panel = ttk.Frame(parent, style="Panel.TFrame", padding=(12, 8))
+        panel.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        self.label(panel, "六路推杆", style="Heading.TLabel").pack(anchor="w", pady=(0, 5))
+        columns = ("slot", "serial", "connection", "target", "actual", "speed", "fault")
+        self.table = ttk.Treeview(panel, columns=columns, show="headings", height=6, takefocus=False)
+        for column, title, width in zip(columns, ("通道", "板卡编号", "连接", "目标 mm", "实测 mm",
+                                                        "杆速 mm/s", "反馈 / 故障"),
+                                        (68, 183, 127, 120, 120, 120, 236)):
+            self.table.heading(column, text=title, anchor="w")
+            self.table.column(column, width=width, minwidth=55, anchor="w")
+        self.table.tag_configure("alternate", background="#f2f7f8")
+        for slot in range(1, 7):
+            self.table.insert("", "end", iid=str(slot), values=(slot, "—", "—", "—", "—", "—", "—"),
+                              tags=("alternate",) if slot % 2 == 0 else ())
+        self.table.pack(fill="x")
+
+    def _show_simulation(self):
+        self.summary.set(f"{VERSION}  ·  仿真")
+        self.simulation = self.motion.Simulation(self.platform_path)
+        self.sample = self.simulation.snapshot()
+        self.simulation = None
+        self.status.set("选择水平升降或沿边滚球")
+
+    def switch_view(self, _event=None):
+        self.stop()
+        if self.link is not None:
+            self.link.close()
+            self.link = None
+        self.simulation = None
+        self.live = self.pose = self.platform = self.fk_previous = None
+        self.min_clearance = None
+        self.sample = {}
+        if self.camera is not None:
+            self.camera.close()
+            self.camera = None
+            self.preview.configure(text="相机未连接", image="")
+            self.camera_button.configure(text="连接相机")
+        self.camera_sample = None
+        if self.view.get() == "仿真":
+            self._show_simulation()
+            return
+        try:
+            from platform_link import GroupLink
+
+            self.link = GroupLink(self.args.boards, self.args.calibration)
+            self.link.start()
+        except (OSError, ValueError, ImportError) as error:
+            self.status.set(str(error))
+            return
+        try:
+            self.platform = self.motion.Platform(self.config, require_measured=True)
+            limits = self.config["limits"]
+            if not all(limits.get(key) is True for key in (
+                "joint_angles_verified", "body_collisions_verified", "performance_measured"
+            )):
+                self.platform = None
+        except ValueError:
+            self.platform = None
+
+    def connect_camera(self):
+        if self.camera is not None:
+            self.camera.close()
+            self.camera = None
+            self.camera_sample = None
+            self.preview.configure(text="相机未连接", image="")
+            self.camera_button.configure(text="连接相机")
+            return
+        self.camera = CameraWorker(self.args.camera)
+        self.camera.start()
+        self.camera_button.configure(text="断开相机")
+        self.view_tabs.select(self.preview)
+
+    def _settings(self, mode):
+        if mode == "lift":
+            return dict(lift_mm=number(self.lift_mm.get(), "升降位移", True),
+                        lift_speed_mm_s=number(self.lift_speed.get(), "升降速度"))
+        pattern = PATTERNS[self.pattern.get()]
+        return dict(ball_pattern=pattern, ball_speed_m_s=number(self.ball_speed.get(), "目标速度") / 1000,
+                    circle_radius_m=number(self.radius.get(), "小圆半径") / 1000 if pattern == "circle" else None)
+
+    def start(self, mode):
+        if self.closing or self.simulation is not None or self.live is not None or self.pending is not None:
+            return
+        try:
+            settings = self._settings(mode)
+            self.min_clearance = None
+            if self.view.get() == "仿真":
+                self.simulation = self.motion.Simulation(self.platform_path, mode=mode, **settings)
+                self.sample = self.simulation.snapshot()
+                self.notice.set("")
+                return
+            if not self._live_ready(mode):
+                raise ValueError("联动需要六路就绪、实测几何和实时传感器反馈")
+            if mode == "ball":
+                if not math.isclose(self.camera_sample.ball_radius_m, self.config["ball"]["ball_radius_m"],
+                                    rel_tol=0, abs_tol=0.0001):
+                    raise ValueError("相机标定与盘面配置的小球半径不一致")
+                self.motion.BallController.from_config(
+                    self.config, settings["ball_pattern"], require_measured=True,
+                    speed_m_s=settings["ball_speed_m_s"], circle_radius_m=settings["circle_radius_m"])
+            if not self.link.enable():
+                raise ValueError("六路状态刚刚改变，请检查连接与就绪状态")
+            self.pending = mode, settings, time.monotonic()
+            self.notice.set("")
+        except (OSError, ValueError, RuntimeError, KeyError) as error:
+            self.live = None
+            self.notice.set(str(error))
+
+    def stop(self):
+        if self.simulation is not None:
+            self.simulation.stop()
+        if self.link is not None:
+            self.link.stop()
+        self.live = self.pending = None
+
+    def _live_ready(self, mode):
+        near_level = self.imu is not None and max(abs(self.imu.roll_rad), abs(self.imu.pitch_rad)) <= math.radians(0.5)
+        return (not self.closing and self.live is None and self.pending is None
+                and bool(self.sample.get("ready")) and self.platform is not None
+                and near_level and (mode != "ball" or self.camera_sample is not None
+                                    and self.camera_sample.fresh() and self.camera_sample.velocity_m_s is not None))
+
+    def _camera_update(self, paint):
+        if self.camera is None:
+            return
+        sample, error = self.camera.snapshot()
+        self.camera_sample = sample
+        if error:
+            self.preview.configure(text=error, image="")
+        elif sample is not None and time.monotonic() - sample.captured_s > 0.15:
+            self.preview.configure(text="相机画面已过期", image="")
+        elif paint and sample is not None and sample is not self.camera_frame:
+            self.camera_frame = sample
+            self.photo = tk.PhotoImage(data=sample.preview_ppm, format="PPM")
+            self.preview.configure(image=self.photo, text="")
+
+    def _real_pose(self):
+        self.imu = read_imu(self.args.imu)
+        self.pose = None
+        if self.platform is None:
+            return
+        rows = self.sample.get("boards", ())
+        if len(rows) != 6 or not all(row.get("connected") and row.get("feedback_valid")
+                                    and row.get("length_mm") is not None for row in rows):
+            return
+        previous = self.fk_previous if self.fk_previous is not None else self.platform.home
+        pose, residual, _ = self.platform.forward(
+            [row["length_mm"] / 1000 for row in sorted(rows, key=lambda row: row["slot"])], previous)
+        if pose is not None and residual <= 0.001:
+            self.pose = self.fk_previous = pose
+
+    def update(self):
+        now = time.monotonic()
+        dt = min(now - self.last_tick, 0.04)
+        self.last_tick = now
+        paint = now - self.last_draw >= 0.06
+        self._camera_update(paint)
+        if self.view.get() == "仿真":
+            if self.simulation is not None:
+                self.sample = self.simulation.step(dt)
+                phase = self.sample["status"]
+                if phase in {"complete", "stopped", "fault"}:
+                    self.simulation = None
+        elif self.link is not None:
+            self.sample = self.link.snapshot()
+            self._real_pose()
+            try:
+                if self.pending is not None:
+                    mode, settings, requested = self.pending
+                    if self.sample["state"] == "running":
+                        if self.pose is None or self.imu is None:
+                            raise ValueError("已请求停止，启动反馈未就绪")
+                        self.live = LiveMotion(self, mode, settings)
+                        self.pending = None
+                    elif self.sample["state"] == "fault" or now - requested > 3:
+                        raise ValueError("六路启用未确认")
+                if self.live is not None:
+                    self.live.update(now)
+            except (ValueError, RuntimeError) as error:
+                self.stop()
+                self.notice.set(str(error))
+        if paint:
+            self.last_draw = now
+            self.redraw()
+        self.root.after(20, self.update)
+
+    def redraw(self):
+        if self.view.get() == "仿真":
+            self._sim_view()
+        elif self.link is not None:
+            self._hardware_view()
+        self.lift_button.state(["!disabled"] if self._button_ready("lift") else ["disabled"])
+        self.ball_button.state(["!disabled"] if self._button_ready("ball") else ["disabled"])
+        self.camera_button.state(["!disabled"] if self.view.get() == "实机网口" else ["disabled"])
+
+    def _button_ready(self, mode):
+        if self.view.get() == "仿真":
+            return not self.closing and self.simulation is None
+        return bool(self._live_ready(mode))
+
+    def _sim_view(self):
+        s = self.sample
+        if not s:
+            return
+        self._metric(s["height_m"], s["roll_rad"], s["pitch_rad"], self._minimum(s["edge_clearance_m"]))
+        self.status.set(f"{PHASES.get(s['status'], s['status'])}  {s.get('message', '')}")
+        for slot, (target, actual) in enumerate(zip(s["target_lengths_m"], s["actual_lengths_m"]), 1):
+            self.table.item(str(slot), values=(slot, "仿真", "模拟反馈", formatted(target * 1000),
+                                              formatted(actual * 1000), "—", PHASES.get(s["status"], s["status"])))
+        self._draw(s["contour_m"], s["ball_path_m"], s["ball_xy_m"], s["target_ball_xy_m"], s["laps"])
+
+    def _hardware_view(self):
+        s = self.sample
+        boards = s.get("boards", ())
+        registered = sum(bool(row.get("serial")) for row in boards)
+        connected = sum(bool(row.get("connected")) for row in boards)
+        phase = s.get("state", "idle")
+        self.summary.set(f"{VERSION}  ·  实机网口  ·  已登记 {registered}/6  ·  已连接 {connected}/6  ·  "
+                         + ("可联动" if self._live_ready("lift") else
+                            PHASES[phase] if phase in ("preparing", "running", "stopping") else "只读 / 待验收"))
+        detail = s.get("reason", "")
+        if self.platform is None:
+            detail = "实测平台几何、关节和动态标定未齐备"
+        elif self.imu is None:
+            detail = "等待实时 IMU 姿态"
+        self.status.set(f"{PHASES.get(phase, phase)}  {detail}")
+        for row in boards:
+            slot = row["slot"]
+            link = "已连接" if row.get("connected") else "未连接" if row.get("serial") else "待登记"
+            health = row.get("fault") or ("反馈有效" if row.get("feedback_valid") else "等待位置反馈")
+            self.table.item(str(slot), values=(slot, row.get("serial") or "—", link,
+                                              formatted(row.get("target_mm")), formatted(row.get("length_mm")),
+                                              formatted(row.get("velocity_mm_s")), health))
+        command = self.live.ball_command if self.live is not None else None
+        self._metric(self.pose.position[2] if self.pose is not None else None,
+                     self.imu.roll_rad if self.imu else None, self.imu.pitch_rad if self.imu else None,
+                     self._minimum(command.clearance_m if command is not None else None))
+        if command is not None:
+            controller = self.live.ball
+            ball = self.camera_sample.xy_m if self.camera_sample and self.camera_sample.fresh() else None
+            self._draw(controller.outline_m, controller.path_m, ball, command.target_m, command.laps)
+        else:
+            self._draw((), (), None, None, 0)
+
+    def _metric(self, height, roll, pitch, clearance):
+        values = (None if height is None else 1000 * height,
+                  None if roll is None else math.degrees(roll),
+                  None if pitch is None else math.degrees(pitch),
+                  None if clearance is None else 1000 * clearance)
+        for variable, value in zip(self.stat_vars, values):
+            variable.set(formatted(value))
+
+    def _minimum(self, clearance):
+        if clearance is not None and math.isfinite(clearance):
+            self.min_clearance = clearance if self.min_clearance is None else min(self.min_clearance, clearance)
+        return self.min_clearance
+
+    def _draw(self, contour, route, ball, target, laps):
+        canvas = self.canvas
+        canvas.delete("all")
+        width, height = canvas.winfo_width(), canvas.winfo_height()
+        if not len(contour):
+            canvas.create_text(width / 2, height / 2, text="等待盘面轨迹", fill="#d3e5e7")
+            return
+        largest = max(abs(component) for point in contour for component in point)
+        scale = max(1, min(width, height) - 36) / (2 * largest)
+
+        def point(xy):
+            return width / 2 + scale * xy[0], height / 2 - scale * xy[1]
+
+        def vertices(points):
+            return [value for xy in points for value in point(xy)]
+
+        canvas.create_polygon(vertices(contour), outline="#89a5ad", fill="#254958", width=2)
+        if len(route) > 1:
+            canvas.create_line(vertices([*route, route[0]]), fill="#91dfd1", dash=(4, 4), width=2)
+        for position, radius, fill in ((target, 4, "#9ef3dd"), (ball, 8, "#f9ca82")):
+            if position is not None:
+                x, y = point(position)
+                canvas.create_oval(x - radius, y - radius, x + radius, y + radius, fill=fill, outline="")
+        if len(route) > 1:
+            canvas.create_text(13, 13, anchor="nw", text=f"完成 {laps} 圈", fill="#d3e5e7")
+
+    def close(self):
+        if self.closing:
+            return
+        self.closing = True
+        if self.camera is not None:
+            self.camera.close()
+        self.stop()
+        if self.link is not None:
+            self.link.close()
+            deadline = time.monotonic() + 1.5
+
+            def finish():
+                thread = self.link.thread
+                if thread is None or not thread.is_alive() or time.monotonic() >= deadline:
+                    self.root.destroy()
+                else:
+                    self.root.after(20, finish)
+
+            finish()
+        else:
+            self.root.destroy()
+
+
+class LiveMotion:
+    """Create grouped rod targets from current measured platform state."""
+
+    def __init__(self, app, mode, settings):
+        import numpy as np
+
+        self.app, self.mode = app, mode
+        self.origin = self.last = None
+        self.pose = app.pose
+        self.last_pose = self.pose
+        rows = sorted(app.sample["boards"], key=lambda row: row["slot"])
+        self.last_lengths = np.asarray([row["length_mm"] / 1000 for row in rows], dtype=float)
+        self.last_velocity = self.last_lengths * 0
+        self.ball_command = None
+        self.leveling = False
+        if mode == "lift":
+            self.trajectory = app.motion.level_trajectory(
+                app.platform, **settings, initial_pose=self.pose)
+            self.heights = [self.trajectory.pose(i).position[2] for i in range(len(self.trajectory.times))]
+        else:
+            self.ball = app.motion.BallController.from_config(
+                app.config, settings["ball_pattern"], require_measured=True,
+                speed_m_s=settings["ball_speed_m_s"], circle_radius_m=settings["circle_radius_m"])
+
+    def update(self, now):
+        from scipy.spatial.transform import Rotation
+        import numpy as np
+
+        app = self.app
+        phase = app.sample.get("state")
+        if self.origin is None:
+            self.origin = self.last = now
+            app.link.set_lengths(self.last_lengths * 1000)
+            return
+        if phase != "running" or app.pose is None or app.imu is None:
+            raise ValueError("平台反馈或姿态丢失，已请求全组停止")
+        dt = now - self.last
+        if dt <= 0:
+            return
+        if dt >= 0.1:
+            raise ValueError("执行周期延迟，已请求全组停止")
+        self.last = now
+        elapsed = now - self.origin
+        _, _, yaw = Rotation.from_matrix(self.pose.rotation).as_euler("xyz")
+        if self.mode == "lift":
+            times = self.trajectory.times
+            position = self.pose.position.copy()
+            position[2] = np.interp(elapsed, times, self.heights)
+            desired = np.zeros(2)
+        else:
+            position = self.pose.position
+            s = app.camera_sample
+            self.ball_command = self.ball.step(
+                elapsed, s.xy_m if s is not None else None, s.velocity_m_s if s is not None else None,
+                age_s=now - s.captured_s if s is not None else math.inf)
+            if self.ball_command.status in {"vision_lost", "outside"}:
+                self.leveling = True
+                app.notice.set("视觉反馈丢失或小球越界，正在回水平")
+            desired = np.zeros(2) if self.leveling else np.array((self.ball_command.roll_rad, self.ball_command.pitch_rad))
+        present = np.array((app.imu.roll_rad, app.imu.pitch_rad))
+        target_rpy = np.r_[desired + np.clip(0.4 * (desired - present), -0.01, 0.01), yaw]
+        old_rpy = Rotation.from_matrix(self.last_pose.rotation).as_euler("xyz")
+        rpy = old_rpy + np.clip(target_rpy - old_rpy, -0.25 * dt, 0.25 * dt)
+        rotation = Rotation.from_euler("xyz", rpy).as_matrix()
+        pose, target, speeds = self._bounded_pose(position, rotation, dt)
+        self.last_pose, self.last_lengths, self.last_velocity = pose, target, speeds
+        app.link.set_lengths(target * 1000, speeds * 1000)
+        if self.leveling and np.max(np.abs(present)) <= math.radians(0.3):
+            app.stop()
+            app.notice.set("平台已回水平，滚球停止")
+        if self.mode == "lift" and elapsed >= self.trajectory.times[-1]:
+            rows = app.sample["boards"]
+            if (abs(app.pose.position[2] - self.heights[-1]) <= 0.001 and
+                    np.max(np.abs(present)) <= math.radians(0.5) and
+                    all(row["velocity_mm_s"] is not None and abs(row["velocity_mm_s"]) <= 0.15 for row in rows)):
+                app.stop()
+                app.notice.set("平稳到位，已请求全组停止")
+            elif elapsed >= self.trajectory.times[-1] + 2.0:
+                raise ValueError("目标高度未确认，已请求全组停止")
+
+    def _bounded_pose(self, position, rotation, dt):
+        from scipy.spatial.transform import Rotation
+        import numpy as np
+
+        app = self.app
+        pose = app.motion.Pose(position, rotation)
+        problem = app.platform.pose_problem(pose)
+        if problem:
+            raise ValueError(f"已请求停止，位姿超出可用范围：{problem}")
+        previous = self.last_pose
+        angle = Rotation.from_matrix(rotation @ previous.rotation.T).as_rotvec()
+        for weight in np.linspace(1, 0, 17):
+            candidate = app.motion.Pose(
+                previous.position + weight * (position - previous.position),
+                Rotation.from_rotvec(weight * angle).as_matrix() @ previous.rotation)
+            if app.platform.pose_problem(candidate):
+                continue
+            target = app.platform.inverse(candidate)
+            speeds = (target - self.last_lengths) / dt
+            if (np.all(np.abs(speeds) <= app.platform.vmax) and
+                    np.all(np.abs(speeds - self.last_velocity) <= app.platform.amax * dt)):
+                return candidate, target, speeds
+        raise ValueError("无法在六杆速度和加速度范围内跟踪位姿，已请求全组停止")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--platform", type=Path, help="实测几何或离线仿真配置")
+    parser.add_argument("--boards", default=APP_DIR / "boards.json", type=Path)
+    parser.add_argument("--calibration", default=APP_DIR / "platform_calibration.json", type=Path)
+    parser.add_argument("--camera", default=APP_DIR / "camera_calibration.json", type=Path)
+    parser.add_argument("--imu", default=APP_DIR / "imu.json", type=Path)
+    parser.add_argument("--smoke-test", action="store_true")
+    args = parser.parse_args(argv)
+    root = tk.Tk()
+    try:
+        app = DesktopApp(root, args)
+        if args.smoke_test:
+            root.update()
+            assert VERSION in root.title()
+            assert len(app.table.get_children()) == 6
+            for mode in ("lift", "ball"):
+                app.start(mode)
+                assert app.simulation is not None
+                for _ in range(5):
+                    app.sample = app.simulation.step(0.02)
+                app.redraw()
+                app.stop()
+                app.simulation = None
+            app.view.set("实机网口")
+            assert not app._button_ready("lift")
+            assert not app._button_ready("ball")
+            app.close()
+            print("FOC-stewart Tk simulation smoke passed")
+        else:
+            root.mainloop()
+    except (ImportError, OSError, ValueError) as error:
+        root.destroy()
+        print(error, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
