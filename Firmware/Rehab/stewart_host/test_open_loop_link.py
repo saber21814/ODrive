@@ -9,7 +9,7 @@ import zlib
 from open_loop_link import EPOCH, PREPARE, START_AT, STATUS, OpenCommand, OpenLoopLink, OpenPhase
 from platform_link import clock_ms
 from rh_transport import Command, HEADER, HELLO_REPLY, IDENTITY, WORD
-from usb_link import DIAGNOSTICS, ODRIVE_USB_ID
+from usb_link import DIAGNOSTICS, ODRIVE_USB_ID, USB_WRITE_TIMEOUT
 
 
 DEFAULT_ROWS = [(25, 20, 10, 1, 1), (-12.5, -10, 5, 1, 1), (0, 0, 0, 0, 0),
@@ -171,6 +171,35 @@ class UsbOpenLoopTest(unittest.TestCase):
                 return snapshot
             time.sleep(0.006)
         self.fail(group.snapshot())
+
+    def test_windows_style_port_settings_are_fixed_and_empty_reads_retry(self):
+        class FixedSerialPort(SerialPort):
+            def __setattr__(self, name, value):
+                if name == "write_timeout" or (name == "timeout" and hasattr(self, name)):
+                    raise AssertionError("Request must not reconfigure a Windows CDC port")
+                super().__setattr__(name, value)
+
+            def write(self, packet):
+                self.empty_first_read = True
+                return super().write(packet)
+
+            def read(self, size):
+                if self.empty_first_read:
+                    self.empty_first_read = False
+                    return b""
+                return super().read(size)
+
+        def open_fixed(*, port, timeout, write_timeout, **_kwargs):
+            self.assertEqual(timeout, 0)
+            self.assertEqual(write_timeout, USB_WRITE_TIMEOUT)
+            stream = FixedSerialPort(self.devices[int(port[3:]) - 1], port, timeout)
+            self.streams.append(stream)
+            return stream
+
+        self._open = open_fixed
+        group = self.link()
+        self.assertTrue(group.run(DEFAULT_ROWS, 3000))
+        self.until(group, lambda view: view["state"] == "complete")
 
     def test_common_due_after_every_ack_and_zero_axis_remains_unarmed(self):
         group = self.link()

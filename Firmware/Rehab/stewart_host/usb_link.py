@@ -15,6 +15,8 @@ ODRIVE_USB_ID = (0x1209, 0x0D32)
 DIAGNOSTICS = struct.Struct("<63I")
 SCAN_PERIOD = 0.5
 USB_TIMEOUT = 0.04
+USB_WRITE_TIMEOUT = 0.010
+USB_READ_POLL = 0.001
 
 
 def usb_drivers():
@@ -92,8 +94,8 @@ class UsbClient(RhSession):
 
     def connect(self):
         port, make_serial = self.directory.lookup(self.board.serial)
-        self.stream = make_serial(port=port, baudrate=115200, timeout=self.timeout,
-                                  write_timeout=self.timeout)
+        self.stream = make_serial(port=port, baudrate=115200, timeout=0,
+                                  write_timeout=USB_WRITE_TIMEOUT)
         self.stream.reset_input_buffer()
         _, identity = self.handshake()
         if identity != int(self.board.serial, 16):
@@ -143,24 +145,24 @@ class UsbClient(RhSession):
         return super().request(command, response, payload, deadline=deadline)
 
     def _send(self, data, deadline):
-        remaining = deadline - self.clock()
-        if remaining <= 0:
+        if deadline <= self.clock():
             raise TimeoutError("USB 发送时限已过")
-        self.stream.write_timeout = remaining
-        if self.stream.write(data) != len(data):
+        if self.stream.write(data) != len(data) or deadline <= self.clock():
             raise TimeoutError("USB 发送超时")
 
     def _recv_exact(self, size, deadline):
+        # Set timeouts once at open. Changing them through pySerial on
+        # Windows reconfigures the port and can exceed a heartbeat period.
         data = bytearray()
         while len(data) < size:
             remaining = deadline - self.clock()
             if remaining <= 0:
                 raise TimeoutError("USB 响应超时")
-            self.stream.timeout = remaining
             chunk = self.stream.read(size - len(data))
-            if not chunk:
-                raise TimeoutError("USB 响应超时")
-            data.extend(chunk)
+            if chunk:
+                data.extend(chunk)
+            else:
+                time.sleep(min(USB_READ_POLL, remaining))
         return data
 
 
