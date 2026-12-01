@@ -101,6 +101,9 @@ class SingleRodPanel(ttk.Frame):
         self.stop_button.grid(row=5, column=1, pady=(12, 0), sticky="w")
         self.clear_button = ttk.Button(panel, text="清故障", command=self.clear_faults)
         self.clear_button.grid(row=5, column=2, pady=(12, 0), sticky="w")
+        self.rl_button = ttk.Button(panel, text="R/L 参数",
+                                    command=lambda: app.open_provisioning(serial=self.serial))
+        self.rl_button.grid(row=5, column=3, columnspan=2, pady=(12, 0), sticky="w")
         ttk.Label(panel, textvariable=self.results, style="Text.TLabel", wraplength=820).grid(
             row=6, column=0, columnspan=6, sticky="w", pady=(12, 0))
 
@@ -220,6 +223,7 @@ class SingleRodPanel(ttk.Frame):
                                and not self.app.closing else ["disabled"])
         self.clear_button.state(["!disabled"] if sample.get("single_clear_ready") and not busy and row
                                  else ["disabled"])
+        self.rl_button.state(["disabled"] if busy or self.app.provisioning is not None else ["!disabled"])
         for widget in (self.picker, self.direction_picker, self.settings_button, *self.entries):
             widget.state(["disabled"] if busy else ["!disabled"])
         self.observer.state(["!disabled"] if outcome and not busy else ["disabled"])

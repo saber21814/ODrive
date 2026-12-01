@@ -459,3 +459,12 @@ board watchdog remains 200 ms. Stage 6 and 2 runtime tests and Windows host
 loopback tests passed. A read-only check of the existing firmware on slot 2
 confirmed the TCP identity and ten bench replies. The new firmware and physical
 actuation have not been verified on that board in this check.
+
+### 2026-12-01 USB-powered Ethernet and motor parameter provisioning
+
+The host exposes separate R/L and network-slot actions and a combined save.
+Review checked selected USB identity, configuration ownership, f32 readback,
+single-save handling across disconnect, and post-reset NVM verification.
+A TCP identity and ten-status check uses the assigned slot
+address. Offline tests use fake hardware and loopback transports. Physical
+USB-only configuration of a blank-NVM board and motor motion remain pending.

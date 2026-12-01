@@ -10,6 +10,7 @@ from tkinter import ttk
 
 from native_faults import CLEAR_COMMAND_TIMEOUT
 from open_loop_panel import OpenLoopPanel
+from provision_panel import ProvisionDialog
 from single_rod_panel import SingleRodPanel
 from vision import CameraWorker, read_imu
 
@@ -62,6 +63,7 @@ class DesktopApp:
         self.imu = None
         self.sample = {}
         self.retiring_thread = None
+        self.provisioning = None
         self.notice = tk.StringVar(value="")
         self.summary = tk.StringVar()
         self.status = tk.StringVar()
@@ -116,12 +118,16 @@ class DesktopApp:
         header.columnconfigure(0, weight=1)
         self.label(header, "六自由度平台版", style="Title.TLabel").grid(row=0, column=0, sticky="w")
         ttk.Label(header, textvariable=self.summary, style="Summary.TLabel").grid(row=1, column=0, sticky="w")
-        picker = ttk.Combobox(header, textvariable=self.view, values=(USB_VIEW, ETHERNET_VIEW, CLOSED_VIEW, SIM_VIEW),
+        picker = self.view_picker = ttk.Combobox(header, textvariable=self.view, values=(USB_VIEW, ETHERNET_VIEW, CLOSED_VIEW, SIM_VIEW),
                               state="readonly", width=11)
         picker.grid(row=0, column=1, rowspan=2, padx=(0, 12))
         picker.bind("<<ComboboxSelected>>", self.switch_view)
         self.stop_button = ttk.Button(header, text="全组停止", style="Stop.TButton", command=self.stop)
         self.stop_button.grid(row=0, column=2, rowspan=2)
+        self.network_setup_button = ttk.Button(header, text="通过 USB 配置网口",
+                                               command=lambda: self.open_provisioning(network=True))
+        self.network_setup_button.grid(row=0, column=3, rowspan=2, padx=(10, 0))
+        self.network_setup_button.grid_remove()
 
         main = self.motion_panel = ttk.Frame(self.root, style="Workspace.TFrame", padding=(18, 12, 18, 8))
         main.columnconfigure(0, weight=1)
@@ -139,6 +145,10 @@ class DesktopApp:
         self.open_tabs.add(self.single_panel, text="单杆调试")
 
     def _select_layout(self):
+        if self.view.get() == ETHERNET_VIEW:
+            self.network_setup_button.grid()
+        else:
+            self.network_setup_button.grid_remove()
         if self.view.get() in OPEN_VIEWS:
             self.motion_panel.pack_forget()
             self.open_tabs.pack(fill="both", expand=True)
@@ -225,6 +235,10 @@ class DesktopApp:
         self.status.set("选择水平升降或沿边滚球")
 
     def switch_view(self, _event=None):
+        if self.provisioning is not None:
+            self.view.set(self.active_view)
+            self.provisioning.lift()
+            return
         if self.active_view in OPEN_VIEWS and self.link is not None and self.link.snapshot().get("busy"):
             self.view.set(self.active_view)
             self.notice.set("请先停止开环试验并确认 PWM 已关闭")
@@ -255,9 +269,35 @@ class DesktopApp:
             self.open_panel.load()
         self._connect_hardware()
 
+    def open_provisioning(self, *, network=False, serial=""):
+        if self.closing or self.view.get() not in OPEN_VIEWS:
+            return
+        if self.provisioning is not None:
+            self.provisioning.lift()
+            return
+        if self.link is not None:
+            if self.link.snapshot().get("busy"):
+                self.notice.set("请先停止试验并确认 PWM 已关闭")
+                return
+            self.retiring_thread = self.link.thread
+            self.link.close()
+            self.link = None
+        self.sample = {"reason": "USB 板卡配置中，运动连接已暂停"}
+        self.provisioning = ProvisionDialog(self, network=network, preferred_serial=serial)
+        self.view_picker.state(("disabled",))
+        self.redraw()
+        self.provisioning.start()
+
+    def finish_provisioning(self):
+        self.provisioning = None
+        self.view_picker.state(("!disabled",))
+        self.sample = {}
+        self.open_panel.load()
+        self._connect_hardware()
+
     def _connect_hardware(self):
         view = self.view.get()
-        if self.closing or view == SIM_VIEW or self.link is not None:
+        if self.closing or self.provisioning is not None or view == SIM_VIEW or self.link is not None:
             return
         if self.retiring_thread is not None and self.retiring_thread.is_alive():
             self.root.after(25, self._connect_hardware)
@@ -438,6 +478,8 @@ class DesktopApp:
         single_tab = view in OPEN_VIEWS and self.open_tabs.select() == str(self.single_panel)
         single_stop = bool(self.sample.get("run_serial")) if self.sample.get("busy") else single_tab
         self.stop_button.configure(text="停止单杆" if view in OPEN_VIEWS and single_stop else "全组停止")
+        configuring = self.provisioning is not None or self.closing or self.sample.get("busy")
+        self.network_setup_button.state(("disabled",) if configuring else ("!disabled",))
         self.stop_button.state(["!disabled"] if self.link is not None or view == SIM_VIEW else ["disabled"])
 
     def _button_ready(self, mode):
@@ -542,6 +584,9 @@ class DesktopApp:
             canvas.create_text(13, 13, anchor="nw", text=f"完成 {laps} 圈", fill="#d3e5e7")
 
     def close(self):
+        if self.provisioning is not None:
+            self.provisioning.close()
+            return
         if self.closing:
             return
         self.closing = True
@@ -713,11 +758,15 @@ def main(argv=None):
             app.redraw()
             assert app.single_panel.start_button.instate(["disabled"])
             assert app.single_panel.clear_button.instate(["disabled"])
+            assert app.single_panel.rl_button.instate(["!disabled"])
+            assert app.network_setup_button.winfo_manager() == ""
             assert app.stop_button.cget("text") == "停止单杆"
             app.view.set(ETHERNET_VIEW)
             app._select_layout()
             app.redraw()
             assert "TCP 自动连接" in app.summary.get()
+            assert app.network_setup_button.winfo_manager() == "grid"
+            assert app.network_setup_button.instate(["!disabled"])
             assert app.open_tabs.winfo_manager() == "pack"
             assert app.single_panel.clear_button.instate(["disabled"])
             app.close()
