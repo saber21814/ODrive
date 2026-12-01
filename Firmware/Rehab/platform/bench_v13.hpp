@@ -11,12 +11,20 @@ bool bench_voltage_ok() {
     return 0.0f<low && low<voltage && voltage<high && std::isfinite(high);
 }
 
-bool bench_dispatch_current() {
-    return !dispatching_command ||
-        (dispatch_port==bench_port && dispatch_epoch==owner_epoch &&
+bool bench_motor_ready() {
+    const auto& a=axes[0];
+    const auto& m=motors[0];
+    return hardware_ready() && bench_voltage_ok() && m.is_calibrated_ &&
+        m.config_.motor_type==Motor::MOTOR_TYPE_HIGH_CURRENT &&
+        (a.encoder_.config_.direction==1 || a.encoder_.config_.direction==-1) &&
+        !a.config_.enable_step_dir && !a.step_dir_active_;
+}
+
+bool bench_dispatch_current(unsigned port=bench_port) {
+    return !(disconnect_bits&(1u<<port)) && (!dispatching_command ||
+        (dispatch_port==port && dispatch_epoch==owner_epoch &&
          dispatch_fault_generation==fault_generation &&
-         dispatch_transport_generation==transport_generation[bench_port] &&
-         !(disconnect_bits&(1u<<bench_port)));
+         dispatch_transport_generation==transport_generation[port]));
 }
 
 bool bench_start_allowed_now() {
@@ -125,13 +133,10 @@ Result bench_start(const wire::Frame& request,wire::Writer& reply) {
     uint32_t id=0;
     CRITICAL_SECTION() {
         if(!bench_dispatch_current())return Result::Stale;
-        if(bench_owned() || stewart_owned() || owner_session || native_writers || !quiescent_axis())return Result::Busy;
+        if(bench_owned() || stewart_owned() || usb_open_owned() || owner_session || native_writers || !quiescent_axis())return Result::Busy;
         auto& a=axes[0];
         auto& m=motors[0];
-        if(!hardware_ready() || !bench_voltage_ok() || !m.is_calibrated_ ||
-           m.config_.motor_type!=Motor::MOTOR_TYPE_HIGH_CURRENT ||
-           (a.encoder_.config_.direction!=1 && a.encoder_.config_.direction!=-1) ||
-           a.config_.enable_step_dir || a.step_dir_active_)return Result::Inhibited;
+        if(!bench_motor_ready())return Result::Inhibited;
         if(!std::isfinite(m.config_.current_lim) || config.current>m.config_.current_lim)
             return Result::InvalidConfig;
 
@@ -175,7 +180,7 @@ Result bench_stop(const wire::Frame& request) {
     if(request.length)return Result::InvalidConfig;
     CRITICAL_SECTION() {
         if(!bench_dispatch_current())return Result::Stale;
-        if(owner_session || stewart_owned())return Result::Busy;
+        if(owner_session || stewart_owned() || usb_open_owned())return Result::Busy;
         if(bench_owned()) {
             if(bench_session!=request.session)return Result::NotOwner;
             bench_stop_locked(BenchEnd::Stopped);
@@ -190,7 +195,7 @@ Result bench_clear(const wire::Frame& request) {
     if(request.length)return Result::InvalidConfig;
     CRITICAL_SECTION() {
         if(!bench_dispatch_current())return Result::Stale;
-        if(bench_owned() || stewart_owned() || owner_session || native_writers || !quiescent_axis())return Result::Busy;
+        if(bench_owned() || stewart_owned() || usb_open_owned() || owner_session || native_writers || !quiescent_axis())return Result::Busy;
         if(stop_asserted() || !board_access::gate_ready() || !bench_voltage_ok())return Result::Inhibited;
         // Native clear includes the existing brake-arm and platform-clear paths.
         odrv.clear_errors();

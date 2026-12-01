@@ -419,3 +419,14 @@ V1.3 `full` 在现有 TCP 协议追加台架状态、原生开环启停、心跳
 独立复核核对了板端控制权、时序、队列重放和断线失能。主机确认实际执行帧，检测持续的杆长跟踪超差，并在仍持有会话时以两次有效低速读回确认停止再释放。固件改用当前控制周期的编码器数据。软件验收与实机标定分开记录，随包标定默认未验收。
 
 V1.3 `full` ARM 构建、镜像检查和 49 套快速回归通过，快速模式跳过 1 套原生测试。Windows 六自由度上位机通过 18 项运动、TCP 回环和视觉测试及 Tk 启动验收。沿边仿真带视觉延迟完成 10 圈，最小边缘余量约 34 mm。旧版单杆测试用原有双板登记样例验证 20 项，现场配置单独继承已有的五路序列号。
+
+### 2026-12-01 USB open-loop group test
+
+Independent review checked transport ownership, scheduled start, replay admission, the
+control interrupt watchdog, zero-motion participants, and fresh IDLE/PWM-off stop
+readback. The first heartbeat on the host must complete 35 ms before planned start.
+The firmware rejects first heartbeats with less than 20 ms remaining.
+The Stage 6 runtime passed 1,375 checks and Stage 2 passed 126. The Windows host
+passed 32 tests and the Tk launch check. Both test suites used simulated hardware.
+The V1.3 full image built with ARM GCC and the application range is separate from NVM.
+No device or mechanical acceptance is recorded here.

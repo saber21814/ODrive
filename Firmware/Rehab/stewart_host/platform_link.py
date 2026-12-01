@@ -1,6 +1,7 @@
 """Synchronized, verified RH positions for the six platform actuators."""
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+from contextlib import ExitStack
 from dataclasses import dataclass
 import json
 import math
@@ -11,10 +12,13 @@ import struct
 import threading
 import time
 
-from rh_transport import EthernetClient, CommandRejected, ProtocolError, board_address
+from rh_transport import Command, EthernetClient, CommandRejected, ProtocolError, board_address
 
 
-STATUS, PREPARE, ENABLE, SETPOINT, STOP, RELEASE = range(33, 39)
+STATUS, PREPARE, ENABLE, SETPOINT, STOP, RELEASE = (
+    Command.PLATFORM_STATUS, Command.PLATFORM_PREPARE, Command.PLATFORM_ENABLE,
+    Command.PLATFORM_SETPOINT, Command.PLATFORM_STOP, Command.PLATFORM_RELEASE,
+)
 STATUS_BODY = struct.Struct("<7I2f")
 CALIBRATION_BODY = struct.Struct("<I7f")
 SETPOINT_BODY = struct.Struct("<IIIff")
@@ -99,8 +103,8 @@ class Channel:
                          feedback_valid=False, homed=False, armed=False, frame=0, epoch=0,
                          fault="未连接" if board.serial else "待登记")
 
-    def call(self, command, payload=b""):
-        return self.client.request(command, payload=payload)
+    def call(self, command, payload=b"", deadline=None):
+        return self.client.request(command, payload=payload, deadline=deadline)
 
     def poll(self):
         if not self.board.serial or time.monotonic() < self.retry_at:
@@ -110,10 +114,14 @@ class Channel:
                 self.client.connect()
                 self.connected = True
             before = time.monotonic()
-            version, now, phase, epoch, frame, flags, faults, length, speed = (
-                self.client.request(STATUS, STATUS_BODY)
-            )
+            status = self.client.platform_status(STATUS_BODY)
             after = time.monotonic()
+            detail = getattr(self.client, "detail", "")
+            if status is None:
+                self.updated = after
+                self.view.update(connected=True, transport_detail=detail, fault="需更新 USB 联动固件")
+                return
+            version, now, phase, epoch, frame, flags, faults, length, speed = status
             if version != 1 or phase > 4 or flags & ~31:
                 raise ProtocolError("平台协议版本或状态无效")
             valid = bool(flags & 1)
@@ -124,7 +132,7 @@ class Channel:
                 self.offset_ms = (now - clock_ms((before + after) / 2)) & 0xFFFFFFFF
                 self.sync_at = after
             self.updated = after
-            self.view.update(connected=True, length_mm=length if valid else None,
+            self.view.update(connected=True, transport_detail=detail, length_mm=length if valid else None,
                              velocity_mm_s=speed if valid else None, phase=phase, frame=frame,
                              epoch=epoch, feedback_valid=valid, armed=bool(flags & 2),
                              gate_ready=bool(flags & 4), homed=bool(flags & 8),
@@ -141,7 +149,7 @@ class Channel:
         self.offset_ms = None
         self.retry_at = time.monotonic() + 0.5
         self.view.update(connected=False, feedback_valid=False, gate_ready=False, quiescent=False,
-                         target_mm=None, length_mm=None, velocity_mm_s=None, fault=reason)
+                         target_mm=None, length_mm=None, velocity_mm_s=None, transport_detail="", fault=reason)
 
     def fresh(self, now):
         return (self.connected and self.offset_ms is not None
@@ -149,7 +157,12 @@ class Channel:
 
 
 class GroupLink:
-    """Serialize commands per socket and give six sockets a common execution time."""
+    """Serialize commands per board and give six boards a common execution time."""
+
+    period = PERIOD
+    lead_ms = LEAD_MS
+    setpoint_budget = None
+    worker_name = "stewart-network"
 
     def __init__(self, boards_path, calibration_path, *, address_for=board_address,
                  client_factory=EthernetClient):
@@ -170,7 +183,7 @@ class GroupLink:
 
     def start(self):
         if self.thread is None:
-            self.thread = threading.Thread(target=self._loop, name="stewart-network", daemon=True)
+            self.thread = threading.Thread(target=self._loop, name=self.worker_name, daemon=True)
             self.thread.start()
 
     def snapshot(self):
@@ -221,24 +234,34 @@ class GroupLink:
         with self.lock:
             self.view = view
 
-    def _parallel(self, fn, arguments):
-        futures = [self.pool.submit(fn, *args) for args in arguments]
+    def _parallel(self, fn, arguments, deadline=None):
+        futures = [self.workers[args[0]].submit(fn, *args) for args in arguments]
+        if deadline is None or not futures:
+            done, pending = futures, ()
+        else:
+            done, pending = wait(futures, timeout=max(0.0, deadline - time.monotonic()),
+                                 return_when=FIRST_EXCEPTION)
         failures = []
-        for future in futures:
+        for future in done:
             try:
                 future.result()
             except (OSError, ProtocolError, CommandRejected, ValueError) as exc:
                 failures.append(exc)
+        if pending:
+            for future in pending:
+                future.cancel()
+            if not failures:
+                failures.append(TimeoutError("六路目标应答超时"))
         return failures
 
     def _poll(self):
         self._parallel(Channel.poll, [(channel,) for channel in self.channels])
 
-    def _group_call(self, command, payloads):
+    def _group_call(self, command, payloads, deadline=None):
         return self._parallel(Channel.call, [
-            (channel, command, payload) for channel, payload in zip(self.channels, payloads)
+            (channel, command, payload, deadline) for channel, payload in zip(self.channels, payloads)
             if channel.connected
-        ])
+        ], deadline)
 
     def _arm(self):
         ready_until = time.monotonic() + MAX_AGE
@@ -280,13 +303,10 @@ class GroupLink:
             target = self.target
         if target is None or now - target[0] > MAX_AGE:
             return "轨迹更新超时"
-        if not all(channel.fresh(now) and channel.view["phase"] == 2
-                   and channel.view["epoch"] == self.epoch and channel.view["feedback_valid"]
-                   and channel.view["armed"] and not channel.view["fault"] for channel in self.channels):
-            return "通道失联、反馈过期或板卡故障"
         rows, error_mm, error_s = self.calibration
         if self.frame:
             if any(channel.view["frame"] != self.frame for channel in self.channels):
+                self.next_send = now + 0.003
                 return "六路执行帧未确认" if now > self.awaiting_until else ""
             for index, (channel, goal) in enumerate(zip(self.channels, self.sent_goal)):
                 if abs(channel.view["length_mm"] - goal) <= error_mm:
@@ -301,15 +321,17 @@ class GroupLink:
         for channel, cal, position, speed in zip(self.channels, rows, positions, speeds):
             if not cal[3] <= position <= cal[4] or abs(speed) > cal[5]:
                 return f"通道 {channel.board.slot} 长度或速度超出行程配置"
-            execution = (clock_ms(now) + LEAD_MS + channel.offset_ms) & 0xFFFFFFFF
+            execution = (clock_ms(now) + self.lead_ms + channel.offset_ms) & 0xFFFFFFFF
             payloads.append(SETPOINT_BODY.pack(self.epoch, self.frame, execution, position, speed))
         if self.cancel.is_set():
             return "已停止请求"
-        failures = self._group_call(SETPOINT, payloads)
+        deadline = None if self.setpoint_budget is None else now + self.setpoint_budget
+        failures = self._group_call(SETPOINT, payloads, deadline)
         if failures:
             return f"六路发送失败：{failures[0]}"
         self.sent_goal = positions
-        self.awaiting_until = now + LEAD_MS / 1000 + PERIOD
+        self.next_send = now + self.period
+        self.awaiting_until = now + self.lead_ms / 1000 + self.period
         for channel, position in zip(self.channels, positions):
             channel.view["target_mm"] = position
         return ""
@@ -348,7 +370,7 @@ class GroupLink:
                    for channel, still in zip(self.channels, measured_still)):
                 self.epoch = 0
                 return True
-            time.sleep(PERIOD)
+            time.sleep(self.period)
         for channel, still in zip(self.channels, measured_still):
             if not channel.connected or channel.view["epoch"] or not still:
                 channel.disconnect("本次停机未确认，请检查板卡")
@@ -358,7 +380,14 @@ class GroupLink:
     def _loop(self):
         reason = ""
         try:
-            with ThreadPoolExecutor(max_workers=6, thread_name_prefix="stewart-board") as self.pool:
+            with ExitStack() as stack:
+                # A tardy port may finish its transfer in the background. STOP
+                # can run on its peers immediately without sharing that port.
+                self.workers = {
+                    channel: stack.enter_context(ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix=f"stewart-board-{channel.board.slot}"))
+                    for channel in self.channels
+                }
                 while True:
                     start = time.monotonic()
                     if self.cancel.is_set() or self.shutdown.is_set():
@@ -384,18 +413,26 @@ class GroupLink:
                             self.phase = "idle" if confirmed else "fault"
                     if self.phase == "running":
                         now = time.monotonic()
-                        if now >= self.next_send:
-                            self.next_send = now + PERIOD
+                        if not all(channel.fresh(now) and channel.view["phase"] == 2
+                                   and channel.view["epoch"] == self.epoch and channel.view["feedback_valid"]
+                                   and channel.view["armed"] and not channel.view["fault"]
+                                   for channel in self.channels):
+                            reason = "通道失联、反馈过期或板卡故障"
+                        elif now >= self.next_send:
                             reason = self._send(now)
-                            if reason:
-                                confirmed = self._halt()
-                                self.phase = "fault"
-                                if not confirmed:
-                                    reason += "，停止未确认"
+                        if reason:
+                            confirmed = self._halt()
+                            self.phase = "fault"
+                            if not confirmed:
+                                reason += "，停止未确认"
                     if self.phase == "idle" and not reason and self.calibration is None:
                         reason = "缺少六杆实测标定和停机验收，当前仅查询"
                     self._publish(reason)
-                    self.wake.wait(max(0.0, PERIOD - (time.monotonic() - start)))
+                    now = time.monotonic()
+                    wait = max(0.0, self.period - (now - start))
+                    if self.phase == "running":
+                        wait = min(wait, max(0.0, self.next_send - now))
+                    self.wake.wait(wait)
                     self.wake.clear()
         finally:
             for channel in self.channels:

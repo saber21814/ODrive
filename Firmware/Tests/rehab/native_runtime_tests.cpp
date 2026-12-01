@@ -100,6 +100,7 @@ static void reset_runtime() {
 #if REHAB_BENCH_TCP
     rp::bench={};rp::bench_session=0;
     rp::stewart={};rp::stewart_session=0;
+    rp::usb_open={};rp::usb_open_session=0;
 #endif
     rp::service.~Service();new (&rp::service) rw::Service(rp::engine,rp::hooks);
 #else

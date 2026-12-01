@@ -1,4 +1,4 @@
-// V1.3 TCP group session. Admission is in the safety task; the native control
+// V1.3 USB CDC or TCP group session. Admission is in the safety task; the native control
 // callback consumes one scheduled target under the shared IRQ exclusion.
 constexpr uint32_t stewart_watchdog_ms=200, stewart_prepare_ms=2000;
 constexpr uint32_t stewart_lookahead_ms=100, stewart_lateness_ms=5;
@@ -113,8 +113,13 @@ void stewart_update() {
     if(!stewart_owned())return;
     CRITICAL_SECTION() {
         if(!quiescent_axis() || stewart.phase==StewartPhase::Enabled)return;
-        if(stewart.disconnected ||
-           (stewart.phase==StewartPhase::Prepared && uint32_t(HAL_GetTick()-stewart.last_ms)>=stewart_prepare_ms)) {
+        // Closing the host COM handle need not trip the USB disconnect callback.
+        // Reclaim the stopped lease without clearing the latched fault.
+        const bool abandoned_usb=stewart.port==platform_usb_port &&
+            (stewart.phase==StewartPhase::Fault || stewart.phase==StewartPhase::Stopping);
+        const bool expired=(stewart.phase==StewartPhase::Prepared || abandoned_usb) &&
+            uint32_t(HAL_GetTick()-stewart.last_ms)>=stewart_prepare_ms;
+        if(stewart.disconnected || expired) {
             stewart_drop_locked();
         } else {
             stewart_restore_locked();
@@ -136,7 +141,7 @@ bool stewart_calibration_valid(const StewartCalibration& c) {
         std::isfinite(c.acceleration_mm_s2*0.2f);
 }
 
-Result stewart_prepare(const wire::Frame& request) {
+Result stewart_prepare(unsigned port,const wire::Frame& request) {
     if(request.length!=32)return Result::InvalidConfig;
     const uint32_t epoch=wire::u32(request.payload);
     const auto* p=request.payload;
@@ -145,12 +150,13 @@ Result stewart_prepare(const wire::Frame& request) {
         bench_real(p+20),bench_real(p+24),bench_real(p+28)};
     if(!epoch || !stewart_calibration_valid(calibration))return Result::InvalidConfig;
     CRITICAL_SECTION() {
-        if(!bench_dispatch_current())return Result::Stale;
-        if(stewart_owned() || bench_owned() || owner_session || native_writers || !quiescent_axis())return Result::Busy;
+        if(!bench_dispatch_current(port))return Result::Stale;
+        if(stewart_owned() || bench_owned() || usb_open_owned() || owner_session || native_writers || !quiescent_axis())return Result::Busy;
         auto& a=axes[0];
         const auto& e=a.encoder_;
         const float velocity_limit=a.controller_.config_.vel_limit;
-        if(active_network_slot<1 || active_network_slot>6 || !hardware_ready() || !bench_voltage_ok() ||
+        if((port==bench_port && (active_network_slot<1 || active_network_slot>6)) ||
+           !hardware_ready() || !bench_voltage_ok() ||
            !stewart_limits_ok() || !a.min_endstop_.config_.enabled || !a.max_endstop_.config_.enabled ||
            !a.homing_.is_homed || !a.motor_.is_calibrated_ || !e.is_ready_ ||
            (e.config_.direction!=1 && e.config_.direction!=-1) || !native_training_compatible() ||
@@ -166,6 +172,7 @@ Result stewart_prepare(const wire::Frame& request) {
         }
         stewart.phase=StewartPhase::Prepared;
         stewart.epoch=epoch;
+        stewart.port=port;
         stewart.last_ms=HAL_GetTick();
         __atomic_store_n(&stewart_session,request.session,__ATOMIC_RELEASE);
         return Result::Ok;
@@ -251,16 +258,18 @@ Result stewart_status(const wire::Frame& request,wire::Writer& reply) {
     return Result::Ok;
 }
 
-Result tcp_motion_command(void* context,unsigned port,const wire::Frame& request,wire::Writer& reply) {
+Result motion_command(void* context,unsigned port,const wire::Frame& request,wire::Writer& reply) {
+    if(wire::is_open_command(request.command))
+        return port==platform_usb_port?usb_open_command(request,reply):Result::Unsupported;
     if(!wire::is_platform_command(request.command))return bench_command(context,port,request,reply);
-    if(port!=bench_port)return Result::Unsupported;
+    if(!platform_transport(port))return Result::Unsupported;
     const auto cmd=static_cast<wire::Command>(request.command);
     if(cmd==wire::Command::PlatformStatus)return stewart_status(request,reply);
-    if(cmd==wire::Command::PlatformPrepare)return stewart_prepare(request);
+    if(cmd==wire::Command::PlatformPrepare)return stewart_prepare(port,request);
     if(request.length!=(cmd==wire::Command::PlatformSetpoint?20u:4u))return Result::InvalidConfig;
     CRITICAL_SECTION() {
-        if(!bench_dispatch_current())return Result::Stale;
-        if(!stewart_owned() || stewart_session!=request.session ||
+        if(!bench_dispatch_current(port))return Result::Stale;
+        if(!stewart_owned() || stewart.port!=port || stewart_session!=request.session ||
            stewart.epoch!=wire::u32(request.payload))return Result::NotOwner;
         const uint32_t now=HAL_GetTick();
         switch(cmd) {
@@ -270,6 +279,7 @@ Result tcp_motion_command(void* context,unsigned port,const wire::Frame& request
                 if(stewart.phase==StewartPhase::Fault || stewart.phase==StewartPhase::Stopping)
                     return Result::Ok;
                 stewart.phase=StewartPhase::Stopping;
+                stewart.last_ms=now;
                 stewart.pending={};
                 ++fault_generation;command_boundary();
                 if(!quiescent_axis()) {
@@ -287,7 +297,13 @@ Result tcp_motion_command(void* context,unsigned port,const wire::Frame& request
     return Result::Inhibited;
 }
 
-bool tcp_motion_session_active(void* context,unsigned port,uint32_t session) {
-    return bench_session_active(context,port,session) ||
-        (port==bench_port && session && __atomic_load_n(&stewart_session,__ATOMIC_ACQUIRE)==session);
+bool motion_session_active(void* context,unsigned port,uint32_t session) {
+    if(bench_session_active(context,port,session))return true;
+    CRITICAL_SECTION() {
+        if(port==platform_usb_port && session && __atomic_load_n(&usb_open_session,__ATOMIC_ACQUIRE)==session)
+            return true;
+        return session && stewart.port==port &&
+            __atomic_load_n(&stewart_session,__ATOMIC_ACQUIRE)==session;
+    }
+    return false;
 }

@@ -360,9 +360,11 @@ static void bench_expiry_and_races() {
     CHECK(result_code(out)==uint32_t(Result::Stale) && !rp::bench_owned() && !motors[0].is_armed_);
 }
 
-static void stewart_position_group() {
+static void stewart_position_group(unsigned owner) {
     const auto tcp=boot_bench();
-    rp::active_network_slot=3;
+    const unsigned observer=owner==0?2:0;
+    const uint32_t owner_session=owner==0?session:tcp,observer_session=owner==0?tcp:session;
+    rp::active_network_slot=owner==0?0:3;
     auto& a=axes[0];
     a.min_endstop_.config_.enabled=a.max_endstop_.config_.enabled=true;
     a.encoder_.pos_estimate_=20.0f;
@@ -382,73 +384,290 @@ static void stewart_position_group() {
     CHECK(writer.word(77) && writer.real(300) && writer.real(20) && writer.real(-2) &&
           writer.real(250) && writer.real(400) && writer.real(4) && writer.real(100));
     rw::put32(epoch,77);
-    CHECK(result_code(request(status_cmd))==uint32_t(Result::Unsupported));
-    CHECK(result_code(request(prepare_cmd,2,tcp,prepare,32))==uint32_t(Result::Inhibited));
+    ++mock_rng.DR;submit(1,rw::Command::Hello);
+    const auto uart=replies(1);
+    CHECK(uart.size()==1 && uart[0].session);
+    CHECK(result_code(request(status_cmd,1,uart[0].session))==uint32_t(Result::Unsupported));
+    CHECK(result_code(request(prepare_cmd,1,uart[0].session,prepare,32))==uint32_t(Result::Unsupported));
+    CHECK(result_code(request(rw::Command::BenchStatus))==uint32_t(Result::Unsupported));
+    CHECK(result_code(request(prepare_cmd,owner,owner_session,prepare,32))==uint32_t(Result::Inhibited));
     a.homing_.is_homed=true;
     a.max_endstop_.active=true;
-    CHECK(result_code(request(prepare_cmd,2,tcp,prepare,32))==uint32_t(Result::Inhibited));
+    CHECK(result_code(request(prepare_cmd,owner,owner_session,prepare,32))==uint32_t(Result::Inhibited));
     a.max_endstop_.active=false;
     a.encoder_.pos_estimate_.fresh=false;
-    CHECK(result_code(request(prepare_cmd,2,tcp,prepare,32))==uint32_t(Result::Inhibited));
+    CHECK(result_code(request(prepare_cmd,owner,owner_session,prepare,32))==uint32_t(Result::Inhibited));
     a.encoder_.pos_estimate_.fresh=true;
-    CHECK(result_code(request(prepare_cmd,2,tcp,prepare,32))==0);
-    CHECK(rp::stewart.phase==rp::StewartPhase::Prepared && !motors[0].is_armed_);
+    if(owner==0)CHECK(result_code(request(prepare_cmd,2,tcp,prepare,32))==uint32_t(Result::Inhibited));
+    CHECK(result_code(request(prepare_cmd,owner,owner_session,prepare,32))==0);
+    CHECK(rp::stewart.phase==rp::StewartPhase::Prepared && rp::stewart.port==owner && !motors[0].is_armed_);
+    CHECK(result_code(request(prepare_cmd,observer,observer_session,prepare,32))==uint32_t(Result::Busy));
+    CHECK(result_code(request(enable_cmd,observer,observer_session,epoch,4))==uint32_t(Result::NotOwner));
+    CHECK(result_code(request(release_cmd,observer,observer_session,epoch,4))==uint32_t(Result::NotOwner));
+    ++mock_rng.DR;submit(owner,rw::Command::Hello);
+    const auto repeated_hello=replies(owner);
+    CHECK(repeated_hello.size()==1 && result_code(repeated_hello[0])==uint32_t(Result::Busy));
     CHECK(!rehab::native_input_allowed() && !rp::motor_may_arm());
     CHECK(result_code(request(rw::Command::Acquire))==uint32_t(Result::Busy));
-    auto s=request(status_cmd,2,tcp);
+    auto s=request(status_cmd,observer,observer_session);
     CHECK(s.length==40 && rw::u32(s.payload+4)==1 && rw::u32(s.payload+12)==1 &&
           rw::u32(s.payload+16)==77 && (rw::u32(s.payload+24)&31)==29);
     CHECK(rp::bench_real(s.payload+32)==300 && rp::bench_real(s.payload+36)==0);
     a.encoder_.vel_estimate_.fresh=false;
-    CHECK(!(rw::u32(request(status_cmd,2,tcp).payload+24)&1));
-    CHECK(result_code(request(enable_cmd,2,tcp,epoch,4))==uint32_t(Result::Inhibited));
+    CHECK(!(rw::u32(request(status_cmd,owner,owner_session).payload+24)&1));
+    CHECK(result_code(request(enable_cmd,owner,owner_session,epoch,4))==uint32_t(Result::Inhibited));
     a.encoder_.vel_estimate_.fresh=true;
-    CHECK(result_code(request(enable_cmd,2,tcp,epoch,4))==0 && controller.input_pos_==20);
+    CHECK(result_code(request(enable_cmd,owner,owner_session,epoch,4))==0 && controller.input_pos_==20);
     CHECK(!rp::motor_may_arm());
     a.current_state_=Axis::AXIS_STATE_CLOSED_LOOP_CONTROL;
     a.requested_state_=Axis::AXIS_STATE_UNDEFINED;
     CHECK(rp::motor_may_arm());
     motors[0].is_armed_=true;
-    CHECK(result_code(request(release_cmd,2,tcp,epoch,4))==uint32_t(Result::Busy));
+    CHECK(result_code(request(release_cmd,owner,owner_session,epoch,4))==uint32_t(Result::Busy));
     rw::Writer setpoint{target,sizeof(target)};
     CHECK(setpoint.word(77) && setpoint.word(1) && setpoint.word(mock_now_ms+20) &&
           setpoint.real(300.04f) && setpoint.real(1.0f));
-    CHECK(result_code(request(setpoint_cmd,2,tcp,target,20))==0);
-    CHECK(result_code(request(setpoint_cmd,2,tcp,target,20))==uint32_t(Result::Busy));
+    CHECK(result_code(request(setpoint_cmd,observer,observer_session,target,20))==uint32_t(Result::NotOwner));
+    CHECK(result_code(request(stop_cmd,observer,observer_session,epoch,4))==uint32_t(Result::NotOwner));
+    rp::disconnected(observer);rp::service_transports();
+    CHECK(motors[0].is_armed_ && !rp::stewart.disconnected && !rp::latched);
+    CHECK(result_code(request(setpoint_cmd,owner,owner_session,target,20))==0);
+    CHECK(result_code(request(setpoint_cmd,owner,owner_session,target,20))==uint32_t(Result::Busy));
     step(19);
     CHECK(rp::stewart.applied.frame==0 && controller.input_pos_==20);
     step(1);
     CHECK(rp::stewart.applied.frame==1 && std::fabs(controller.input_pos_-19.98f)<0.0001f &&
           controller.input_vel_==-0.5f);
-    CHECK(result_code(request(setpoint_cmd,2,tcp,target,20))==uint32_t(Result::Stale));
-    CHECK(result_code(request(stop_cmd,2,tcp,epoch,4))==0);
+    CHECK(result_code(request(setpoint_cmd,owner,owner_session,target,20))==uint32_t(Result::Stale));
+    CHECK(result_code(request(stop_cmd,owner,owner_session,epoch,4))==0);
     CHECK(!motors[0].is_armed_ && !rp::motor_may_arm());
-    CHECK(result_code(request(release_cmd,2,tcp,epoch,4))==uint32_t(Result::Busy));
+    CHECK(result_code(request(release_cmd,owner,owner_session,epoch,4))==uint32_t(Result::Busy));
     idle_native();worker_once();
     CHECK(controller.config_.control_mode==Controller::CONTROL_MODE_TORQUE_CONTROL &&
           controller.config_.input_mode==Controller::INPUT_MODE_TORQUE_RAMP &&
           !controller.config_.enable_vel_limit && !a.config_.enable_watchdog);
-    CHECK(result_code(request(release_cmd,2,tcp,epoch,4))==0 && rehab::native_input_allowed());
-    CHECK(!(rw::u32(request(status_cmd,2,tcp).payload+24)&1));
+    CHECK(result_code(request(release_cmd,owner,owner_session,epoch,4))==0 && rehab::native_input_allowed());
+    CHECK(!(rw::u32(request(status_cmd,owner,owner_session).payload+24)&1));
 
     mock_now_ms=UINT32_MAX-12;
-    CHECK(result_code(request(prepare_cmd,2,tcp,prepare,32))==0);
-    CHECK(result_code(request(enable_cmd,2,tcp,epoch,4))==0);
+    CHECK(result_code(request(prepare_cmd,owner,owner_session,prepare,32))==0);
+    CHECK(result_code(request(enable_cmd,owner,owner_session,epoch,4))==0);
     a.current_state_=Axis::AXIS_STATE_CLOSED_LOOP_CONTROL;
     a.requested_state_=Axis::AXIS_STATE_UNDEFINED;
     motors[0].is_armed_=true;
     rw::put32(target+8,mock_now_ms+20);
-    CHECK(result_code(request(setpoint_cmd,2,tcp,target,20))==0);
+    CHECK(result_code(request(setpoint_cmd,owner,owner_session,target,20))==0);
     step(20);CHECK(rp::stewart.applied.frame==1);
     step(199);CHECK(motors[0].is_armed_);
-    step(1);CHECK(!motors[0].is_armed_ && (rp::latched&rehab::FaultTargetExpired));
-    rp::disconnected(2);idle_native();worker_once();
+    if(owner==0) {
+        rp::disconnected(owner);
+        CHECK(!motors[0].is_armed_ && (rp::latched&rehab::FaultHeartbeat) && rp::stewart.disconnected);
+        rp::service_transports();
+        mock_rng.DR=owner_session;submit(owner,rw::Command::Hello);
+        const auto reused=replies(owner);
+        CHECK(reused.size()==1 && !reused[0].session && result_code(reused[0])==uint32_t(Result::Inhibited));
+    } else {
+        step(1);CHECK(!motors[0].is_armed_ && (rp::latched&rehab::FaultTargetExpired));
+        rp::disconnected(owner);
+    }
+    idle_native();worker_once();
     CHECK(!rp::stewart_owned() && !a.config_.enable_watchdog);
+}
+
+static void stewart_host_loss(unsigned owner,bool watchdog) {
+    const auto tcp=boot_bench();
+    const uint32_t lease=owner==0?session:tcp;
+    rp::active_network_slot=owner==0?0:3;
+    auto& a=axes[0];
+    a.min_endstop_.config_.enabled=a.max_endstop_.config_.enabled=true;
+    a.homing_.is_homed=true;
+    a.encoder_.pos_estimate_=20.0f;
+    a.encoder_.vel_estimate_=0.0f;
+    mock_now_ms=UINT32_MAX-230;
+    uint8_t prepare[32]{},epoch[4]{};
+    rw::Writer writer{prepare,sizeof(prepare)};
+    CHECK(writer.word(79) && writer.real(300) && writer.real(20) && writer.real(-2) &&
+          writer.real(250) && writer.real(400) && writer.real(4) && writer.real(100));
+    rw::put32(epoch,79);
+    CHECK(result_code(request(rw::Command::PlatformPrepare,owner,lease,prepare,32))==0);
+    CHECK(result_code(request(rw::Command::PlatformEnable,owner,lease,epoch,4))==0);
+    a.current_state_=Axis::AXIS_STATE_CLOSED_LOOP_CONTROL;
+    a.requested_state_=Axis::AXIS_STATE_UNDEFINED;
+    motors[0].is_armed_=true;
+    if(watchdog) {
+        step(rp::stewart_watchdog_ms-1);CHECK(motors[0].is_armed_);
+        step(1);
+        CHECK(rp::stewart.phase==rp::StewartPhase::Fault && (rp::latched&rehab::FaultTargetExpired));
+    } else {
+        CHECK(result_code(request(rw::Command::PlatformStop,owner,lease,epoch,4))==0);
+        CHECK(rp::stewart.phase==rp::StewartPhase::Stopping && !rp::latched);
+    }
+    CHECK(!motors[0].is_armed_ && !rp::stewart.disconnected && rp::stewart_owned());
+    const auto stopped_ms=mock_now_ms;
+    mock_now_ms=stopped_ms+rp::stewart_prepare_ms-1;
+    if(watchdog)idle_native();
+    worker_once();
+    CHECK(rp::stewart_owned());
+    ++mock_rng.DR;submit(owner,rw::Command::Hello);
+    const auto early=replies(owner);
+    CHECK(early.size()==1 && result_code(early[0])==uint32_t(Result::Busy));
+    mock_now_ms=stopped_ms+rp::stewart_prepare_ms;
+    if(!watchdog) {
+        worker_once();CHECK(rp::stewart_owned()); // Expiry also requires quiescence.
+        idle_native();
+    }
+    worker_once();
+    if(owner==2) {
+        CHECK(rp::stewart_owned());
+        CHECK(result_code(request(rw::Command::PlatformRelease,owner,lease,epoch,4))==0);
+    } else {
+        CHECK(!rp::stewart_owned() && !a.config_.enable_watchdog);
+        ++mock_rng.DR;submit(owner,rw::Command::Hello);
+        const auto recovered=replies(owner);
+        CHECK(recovered.size()==1 && result_code(recovered[0])==0 && recovered[0].session!=lease);
+        if(watchdog) {
+            CHECK(rp::latched&rehab::FaultTargetExpired);
+            CHECK(result_code(request(rw::Command::PlatformPrepare,owner,recovered[0].session,prepare,32))==
+                  uint32_t(Result::Inhibited));
+        }
+    }
+}
+
+static std::array<uint8_t,28> open_payload(uint32_t epoch,float distance=-25,float velocity=-20,
+                                          uint32_t duration=3000) {
+    std::array<uint8_t,28> payload{};
+    rw::Writer w{payload.data(),payload.size()};
+    w.word(epoch);w.real(distance);w.real(velocity);w.real(distance==0?0:10);
+    w.real(distance==0?0:2);w.real(distance==0?0:1);w.word(duration);
+    return payload;
+}
+
+static uint32_t open_word(rw::Command cmd,uint32_t epoch,uint32_t due=0) {
+    uint8_t data[8]{};
+    rw::put32(data,epoch);rw::put32(data+4,due);
+    return result_code(request(cmd,0,0,data,cmd==rw::Command::OpenStartAt?8:4));
+}
+
+static void open_prepare(uint32_t epoch,float distance=-25,float velocity=-20,uint32_t duration=3000) {
+    const auto data=open_payload(epoch,distance,velocity,duration);
+    CHECK(result_code(request(rw::Command::OpenPrepare,0,0,data.data(),data.size()))==0);
+}
+
+static void open_schedule(uint32_t epoch,bool heartbeat=true) {
+    CHECK(open_word(rw::Command::OpenStartAt,epoch,mock_now_ms+100)==0);
+    if(heartbeat)CHECK(open_word(rw::Command::OpenHeartbeat,epoch)==0);
+    mock_now_ms+=99;rp::usb_open_update();
+    CHECK(!motors[0].is_armed_ && axes[0].requested_state_==Axis::AXIS_STATE_UNDEFINED);
+    ++mock_now_ms;rp::usb_open_update();
+}
+
+static void usb_open_run_and_stop() {
+    const auto tcp=boot_bench();
+    auto& a=axes[0];
+    a.config_.general_lockin.current=.7f;a.config_.watchdog_timeout=2.5f;
+    const uint32_t epoch=717;
+    CHECK(result_code(request(rw::Command::OpenStatus,2,tcp))==uint32_t(Result::Unsupported));
+    auto status=request(rw::Command::OpenStatus);
+    CHECK(status.length==48 && rw::u32(status.payload+4)==1 && rw::u32(status.payload+28)==6);
+    const auto bad=open_payload(epoch,-25,20);
+    CHECK(result_code(request(rw::Command::OpenPrepare,0,0,bad.data(),bad.size()))==uint32_t(Result::InvalidConfig));
+    open_prepare(epoch);
+    CHECK(rp::usb_open_owned() && a.config_.general_lockin.current==.7f && !a.config_.enable_watchdog);
+    CHECK(!rehab::native_input_allowed() && !rp::axis_request_allowed(Axis::AXIS_STATE_LOCKIN_SPIN));
+    CHECK(result_code(request(rw::Command::Acquire))==uint32_t(Result::Busy));
+    const auto tcp_start=bench_payload();
+    CHECK(result_code(request(rw::Command::BenchStart,2,tcp,tcp_start.data(),tcp_start.size()))==uint32_t(Result::Busy));
+    CHECK(open_word(rw::Command::OpenStartAt,epoch,mock_now_ms+29)==uint32_t(Result::InvalidConfig));
+    CHECK(open_word(rw::Command::OpenStartAt,epoch+1,mock_now_ms+100)==uint32_t(Result::NotOwner));
+    CHECK(open_word(rw::Command::OpenHeartbeat,epoch)==uint32_t(Result::InvalidState));
+    mock_now_ms=0xffffffd0u;rp::usb_open.prepared_ms=mock_now_ms;
+    open_schedule(epoch);
+    CHECK(a.config_.general_lockin.finish_distance==-25 && a.config_.enable_watchdog && a.config_.watchdog_timeout==.2f);
+    arm_bench();
+    a.open_loop_controller_.total_distance_=-11.1f;
+    status=request(rw::Command::OpenStatus);
+    CHECK(rw::u32(status.payload+12)==epoch && rw::u32(status.payload+16)==3 && rw::u32(status.payload+20)==mock_now_ms);
+    CHECK(rw::u32(status.payload+24)==uint32_t(Axis::AXIS_STATE_LOCKIN_SPIN) && rw::u32(status.payload+28)==1);
+    CHECK(rp::bench_real(status.payload+40)==-25 && rp::bench_real(status.payload+44)==-11.1f);
+    const auto count=a.watchdog_feeds;
+    CHECK(open_word(rw::Command::OpenHeartbeat,epoch)==0 && a.watchdog_feeds==count+1);
+    rp::disconnected(2);rp::service_transports();CHECK(motors[0].is_armed_);
+    a.open_loop_controller_.total_distance_=-25;
+    idle_native();rp::usb_open_update();
+    CHECK(!rp::usb_open_owned() && !a.config_.enable_watchdog && a.config_.watchdog_timeout==2.5f);
+    CHECK(a.config_.general_lockin.current==.7f && rp::usb_open.outcome==rp::BenchEnd::Complete);
+    status=request(rw::Command::OpenStatus);
+    CHECK(rw::u32(status.payload+16)==4 && rw::u32(status.payload+36)==1 && rp::bench_real(status.payload+44)==-25);
+    CHECK(open_word(rw::Command::OpenHeartbeat,epoch)==0 && open_word(rw::Command::OpenStop,epoch)==0);
+
+    open_prepare(epoch+1,0,0);open_schedule(epoch+1);
+    CHECK(rp::usb_open.phase==rp::UsbOpenPhase::Complete && !rp::usb_open_owned() && !motors[0].is_armed_);
+    CHECK(a.requested_state_==Axis::AXIS_STATE_UNDEFINED && a.config_.general_lockin.current==.7f);
+    open_prepare(epoch+2);open_schedule(epoch+2);arm_bench();
+    a.open_loop_controller_.total_distance_=-6;
+    CHECK(open_word(rw::Command::OpenStop,epoch+2)==0);
+    CHECK(!motors[0].is_armed_ && rp::usb_open.phase==rp::UsbOpenPhase::Stopped && rp::usb_open.travelled==-6);
+    idle_native();rp::usb_open_update();CHECK(!rp::usb_open_owned());
+}
+
+static void usb_open_expiries() {
+    constexpr uint32_t epoch=240;
+    boot_bench();open_prepare(epoch);open_schedule(epoch,false);
+    CHECK(!motors[0].is_armed_ && rp::usb_open.phase==rp::UsbOpenPhase::Fault);
+    CHECK((rp::latched&rehab::FaultHeartbeat) && axes[0].requested_state_!=Axis::AXIS_STATE_LOCKIN_SPIN);
+
+    boot_bench();mock_now_ms=0xfffffff0u;open_prepare(epoch);
+    const uint32_t wrapped_due=mock_now_ms+100;
+    CHECK(open_word(rw::Command::OpenStartAt,epoch,wrapped_due)==0);
+    mock_now_ms=wrapped_due-19;
+    CHECK(open_word(rw::Command::OpenHeartbeat,epoch)==uint32_t(Result::Stale));
+    mock_now_ms=wrapped_due+1;
+    CHECK(open_word(rw::Command::OpenHeartbeat,epoch)==uint32_t(Result::Stale));
+    rp::usb_open_update();
+    CHECK(rp::usb_open.outcome==rp::BenchEnd::Heartbeat && !motors[0].is_armed_);
+
+    boot_bench();open_prepare(epoch);
+    const uint32_t due=mock_now_ms+100;
+    CHECK(open_word(rw::Command::OpenStartAt,epoch,due)==0);
+    mock_now_ms=due-20;CHECK(open_word(rw::Command::OpenHeartbeat,epoch)==0);
+    mock_now_ms=due-1;CHECK(open_word(rw::Command::OpenHeartbeat,epoch)==0);
+    mock_now_ms=due;rp::usb_open_update();
+    CHECK(axes[0].requested_state_==Axis::AXIS_STATE_LOCKIN_SPIN && rp::usb_open.phase==rp::UsbOpenPhase::Active);
+
+    boot_bench();open_prepare(epoch);open_schedule(epoch);arm_bench();
+    mock_now_ms=rp::usb_open.heartbeat_ms+199;
+    rp::fast_guard();CHECK(motors[0].is_armed_);
+    ++mock_now_ms;rp::fast_guard();
+    CHECK(!motors[0].is_armed_ && rp::usb_open.outcome==rp::BenchEnd::Heartbeat);
+    idle_native();rp::usb_open_update();CHECK(!rp::usb_open_owned());
+
+    boot_bench();open_prepare(epoch);open_schedule(epoch);arm_bench();
+    rp::disconnected(0);
+    CHECK(!motors[0].is_armed_ && rp::usb_open.outcome==rp::BenchEnd::Disconnect);
+    idle_native();rp::usb_open_update();rp::service_transports();CHECK(!rp::usb_open_owned());
+    ++mock_rng.DR;submit(0,rw::Command::Hello);const auto next=replies(0);
+    CHECK(next.size()==1 && next[0].session!=session);
+    session=next[0].session;
+    CHECK(open_word(rw::Command::OpenHeartbeat,epoch)==uint32_t(Result::NotOwner));
+    CHECK(axes[0].requested_state_==Axis::AXIS_STATE_UNDEFINED);
+
+    boot_bench();open_prepare(epoch);open_schedule(epoch);arm_bench();
+    for(unsigned i=0;i<59;++i){mock_now_ms+=50;CHECK(open_word(rw::Command::OpenHeartbeat,epoch)==0);}
+    mock_now_ms+=49;rp::fast_guard();CHECK(motors[0].is_armed_);
+    ++mock_now_ms;rp::fast_guard();
+    CHECK(!motors[0].is_armed_ && rp::usb_open.outcome==rp::BenchEnd::Deadline);
+
+    boot_bench();open_prepare(epoch);
+    mock_now_ms+=2000;rp::usb_open_update();
+    CHECK(!rp::usb_open_owned() && rp::usb_open.outcome==rp::BenchEnd::Deadline && !rp::latched);
+    CHECK(open_word(rw::Command::OpenStartAt,epoch,mock_now_ms+100)==uint32_t(Result::InvalidState));
 }
 
 int main(){try{
     test_preserve_parameters_and_boot();test_network_slot_and_identity();native_isolation();admission_and_exit();faults_and_sessions();old_generation();mutation_race_and_replay();observers_and_deadlines();
     bench_start_finish_and_stop();bench_expiry_and_races();
-    stewart_position_group();
+    stewart_position_group(2);stewart_position_group(0);
+    stewart_host_loss(0,true);stewart_host_loss(0,false);stewart_host_loss(2,false);
+    usb_open_run_and_stop();usb_open_expiries();
     std::printf("PASS: %u V1.3 training/native integration checks\n",checks);
 }catch(const TestFailure&){return 1;}return 0;}

@@ -41,6 +41,8 @@ float fet_temp=NAN,aux_temp=NAN;
 bool started=false;
 #if REHAB_BENCH_TCP
 constexpr unsigned bench_port=2;
+constexpr unsigned platform_usb_port=0;
+bool platform_transport(unsigned port) {return port==platform_usb_port || port==bench_port;}
 constexpr uint32_t bench_heartbeat_ms=1000;
 enum class BenchPhase : uint32_t { Idle, Active, Stopping };
 enum class BenchEnd : uint32_t { None, Complete, Stopped, Disconnect, Heartbeat, Deadline, Fault };
@@ -53,6 +55,17 @@ struct BenchRun {
     Axis::LockinConfig_t saved_lockin{};
 } bench;
 uint32_t bench_session=0;
+enum class UsbOpenPhase : uint32_t { Idle, Prepared, Scheduled, Active, Complete, Stopped, Fault };
+struct UsbOpenRun {
+    UsbOpenPhase phase=UsbOpenPhase::Idle;
+    BenchEnd outcome=BenchEnd::None;
+    uint32_t session=0, epoch=0, prepared_ms=0, execute_ms=0, started_ms=0;
+    uint32_t dispatched_ms=0, heartbeat_ms=0, duration_ms=0;
+    bool heartbeat_seen=false, seen_armed=false, configured=false, saved_watchdog=false;
+    float travelled=0, saved_watchdog_timeout=0;
+    Axis::LockinConfig_t config{}, saved_lockin{};
+} usb_open;
+uint32_t usb_open_session=0;
 enum class StewartPhase : uint32_t { Idle, Prepared, Enabled, Stopping, Fault };
 struct StewartCalibration {
     float reference_mm=0, reference_turns=0, mm_per_turn=0;
@@ -67,6 +80,7 @@ struct StewartRun {
     StewartCalibration calibration;
     StewartTarget applied, pending;
     uint32_t epoch=0, last_ms=0;
+    unsigned port=3;
     bool disconnected=false, modes_set=false, was_armed=false;
     Controller::ControlMode control_mode=Controller::CONTROL_MODE_POSITION_CONTROL;
     Controller::InputMode input_mode=Controller::INPUT_MODE_PASSTHROUGH;
@@ -89,6 +103,16 @@ bool bench_owned() {
     return false;
 #endif
 }
+bool usb_open_owned() {
+#if REHAB_BENCH_TCP
+    return __atomic_load_n(&usb_open_session,__ATOMIC_ACQUIRE)!=0;
+#else
+    return false;
+#endif
+}
+#if REHAB_BENCH_TCP
+void usb_open_mark_fault_locked();
+#endif
 template<size_t N> class SpscBytes {
 public:
     bool write(const uint8_t* src,size_t n,const uint32_t* revision=nullptr) {
@@ -160,7 +184,10 @@ void trip(uint32_t why,bool event=true) {
             bench.phase=BenchPhase::Stopping;
             bench.outcome=BenchEnd::Fault;
         }
+        if(usb_open_owned())usb_open_mark_fault_locked();
         if(stewart_owned()) {
+            if(stewart.port==platform_usb_port && stewart.phase!=StewartPhase::Fault)
+                stewart.last_ms=HAL_GetTick();
             stewart.phase=StewartPhase::Fault;
             stewart.pending={};
         }
@@ -200,6 +227,7 @@ bool quiescent_axis() {
 #endif
 #if REHAB_BENCH_TCP
 #include "bench_v13.hpp"
+#include "usb_open_v13.hpp"
 #include "stewart_v13.hpp"
 #endif
 uint32_t new_session(void*) {
@@ -233,7 +261,7 @@ Result set_network(void*,const uint8_t* bytes,size_t length) {
     if(!c.port || !c.ip[0] || c.ip[0]>=224 || c.ip[0]==127 || !mask || host_mask<=1 ||
        (host_mask&(host_mask+1u)) || !(ip&host_mask) || (ip&host_mask)==host_mask)return Result::InvalidConfig;
     CRITICAL_SECTION(){
-        if(!quiescent_axis() || bench_owned() || stewart_owned())return Result::Busy;
+        if(!quiescent_axis() || bench_owned() || stewart_owned() || usb_open_owned())return Result::Busy;
         if(dispatching_command && dispatch_fault_generation!=fault_generation)return Result::Stale;
         std::memcpy(c.mac,pending_network.mac,sizeof(c.mac));
         pending_network=c;++network_revision;
@@ -253,10 +281,11 @@ wire::Hooks hooks={nullptr,new_session,take_control,release_control,
         if(cmd!=uint16_t(wire::Command::Heartbeat) && cmd!=uint16_t(wire::Command::Status) &&
            cmd!=uint16_t(wire::Command::BenchStatus) && cmd!=uint16_t(wire::Command::BenchHeartbeat) &&
            cmd!=uint16_t(wire::Command::PlatformStatus) && cmd!=uint16_t(wire::Command::PlatformSetpoint) &&
+           cmd!=uint16_t(wire::Command::OpenStatus) && cmd!=uint16_t(wire::Command::OpenHeartbeat) &&
            cmd!=uint16_t(wire::Command::GetIdentity))log(cmd,uint32_t(result));},
     [](void*){trip(FaultStop);},begin_mutation,end_mutation,device_identity
 #if REHAB_BENCH_TCP
-    ,tcp_motion_command,tcp_motion_session_active
+    ,motion_command,motion_session_active
 #endif
 };
 wire::Service service(engine,hooks);
@@ -293,6 +322,7 @@ void safety_main(void*) {
 #if REHAB_BENCH_TCP
         bench_update();
         stewart_update();
+        usb_open_update();
 #endif
         service_transports();
 #if REHAB_ENABLE_APPLICATION
@@ -332,7 +362,7 @@ uint32_t network_slot() {
 
 bool set_network_slot(uint32_t slot) {
     CRITICAL_SECTION() {
-        if (!quiescent_axis() || bench_owned() || stewart_owned()) return false;
+        if (!quiescent_axis() || bench_owned() || stewart_owned() || usb_open_owned()) return false;
 #if REHAB_ENABLE_APPLICATION
         if (owner_session) return false;
 #endif
@@ -393,6 +423,9 @@ void start() {
 }
 void fast_guard() {
     if(stop_asserted())physical_stop(false);
+#if REHAB_BENCH_TCP
+    if(usb_open_owned())usb_open_guard();
+#endif
     if(motors[0].is_armed_ && !hardware_ready())trip(FaultPlatform,false);
 #if REHAB_ENABLE_APPLICATION
     if(owner_session && target.enable && !training_target_valid())trip(FaultTargetExpired,false);
@@ -412,6 +445,13 @@ void control_hook() {
 void post_controller_hook() {training_post_control();}
 bool motor_may_arm() {
 #if REHAB_BENCH_TCP
+    if(usb_open_owned()) {
+        CRITICAL_SECTION() {
+            return usb_open_motion_allowed(HAL_GetTick()) &&
+                axes[0].current_state_==Axis::AXIS_STATE_LOCKIN_SPIN &&
+                axes[0].requested_state_==Axis::AXIS_STATE_UNDEFINED;
+        }
+    }
     if(stewart_owned()) {
         CRITICAL_SECTION() {
             return stewart_permits_motion(HAL_GetTick()) &&
@@ -438,7 +478,7 @@ void native_clear_faults() {
     CRITICAL_SECTION(){
         if(quiescent_axis() && !stop_asserted()) {
 #if REHAB_ENABLE_APPLICATION
-            if(owner_session || bench_owned() || stewart_owned())return;
+            if(owner_session || bench_owned() || stewart_owned() || usb_open_owned())return;
             native_clear_requested=true;
 #endif
             latched=0;
@@ -451,6 +491,11 @@ bool axis_request_allowed(uint32_t state) {
     if(owner_session && state!=Axis::AXIS_STATE_CLOSED_LOOP_CONTROL)return false;
 #endif
 #if REHAB_BENCH_TCP
+    if(usb_open_owned()) {
+        CRITICAL_SECTION() {
+            return state==Axis::AXIS_STATE_LOCKIN_SPIN && usb_open_motion_allowed(HAL_GetTick());
+        }
+    }
     if(stewart_owned()) {
         CRITICAL_SECTION() {
             return state==Axis::AXIS_STATE_CLOSED_LOOP_CONTROL && stewart_permits_motion(HAL_GetTick());
@@ -494,10 +539,12 @@ void disconnected(unsigned port) {
 #endif
     __atomic_fetch_or(&disconnect_bits,1u<<port,__ATOMIC_RELEASE);
 #if REHAB_BENCH_TCP
+    if(port==platform_usb_port && usb_open_owned())
+        usb_open_finish_locked(BenchEnd::Disconnect,FaultHeartbeat);
     if(port==bench_port && bench.phase==BenchPhase::Active) {
         bench_stop_locked(BenchEnd::Disconnect,FaultHeartbeat);
     }
-    if(port==bench_port && stewart_owned()) {
+    if(stewart_owned() && stewart.port==port) {
         stewart.disconnected=true;
         if(stewart.phase==StewartPhase::Enabled)trip(FaultHeartbeat,false);
     }
@@ -541,8 +588,9 @@ void service_transports() {
             // Service's session, payload and replay validation.
             if(frame.command==uint16_t(wire::Command::Stop)
 #if REHAB_BENCH_TCP
-               || (c.port==bench_port && (frame.command==uint16_t(wire::Command::BenchStop)
-                    || frame.command==uint16_t(wire::Command::PlatformStop)))
+               || (c.port==bench_port && frame.command==uint16_t(wire::Command::BenchStop))
+               || (platform_transport(c.port) && frame.command==uint16_t(wire::Command::PlatformStop))
+               || (c.port==platform_usb_port && frame.command==uint16_t(wire::Command::OpenStop))
 #endif
             ) {
                 handle_frame(c.port,frame,response);
@@ -692,7 +740,7 @@ namespace rehab {
 #if REHAB_ENABLE_APPLICATION
 bool begin_native_write() {
     CRITICAL_SECTION(){
-        if(platform::owner_session || platform::bench_owned() || platform::stewart_owned()){++platform::native_rejected;return false;}
+        if(platform::owner_session || platform::bench_owned() || platform::stewart_owned() || platform::usb_open_owned()){++platform::native_rejected;return false;}
         ++platform::native_writers;return true;
     }
     return false;
@@ -700,7 +748,7 @@ bool begin_native_write() {
 void end_native_write(){CRITICAL_SECTION(){if(platform::native_writers)--platform::native_writers;}}
 bool native_input_allowed(){
     return __atomic_load_n(&platform::owner_session,__ATOMIC_ACQUIRE)==0 &&
-        !platform::bench_owned() && !platform::stewart_owned();
+        !platform::bench_owned() && !platform::stewart_owned() && !platform::usb_open_owned();
 }
 bool native_stop_property(const void* object,const void* value,size_t length) {
     if(!native_input_allowed() && object==&axes[0].requested_state_ && length==sizeof(axes[0].requested_state_)) {
