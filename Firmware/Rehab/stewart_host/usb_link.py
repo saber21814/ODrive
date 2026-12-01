@@ -98,7 +98,7 @@ class UsbClient(RhSession):
         _, identity = self.handshake()
         if identity != int(self.board.serial, 16):
             raise ProtocolError(f"序列号不符 · 读回 {identity:012X}")
-        self.detail = f"dev{self.board.slot - 1} · {port}"
+        self.detail = f"dev{self.board.slot - 1} · {port}" if self.board.slot else f"未登记 · {port}"
 
     def close(self):
         if self.stream is not None:

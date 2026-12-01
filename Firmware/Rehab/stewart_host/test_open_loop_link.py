@@ -44,8 +44,11 @@ class BoardModel:
             else:
                 self.outcome = 1
         elapsed_ms = (now - self.started) & 0xFFFFFFFF
-        if self.phase == OpenPhase.ACTIVE and elapsed_ms / 1000 >= self.motion_time:
-            self.phase, self.outcome, self.travelled = OpenPhase.COMPLETE, 1, self.target
+        if self.phase == OpenPhase.ACTIVE:
+            if time.perf_counter() - self.last_heartbeat >= 0.200:
+                self.phase, self.outcome = OpenPhase.FAULT, 4
+            elif elapsed_ms / 1000 >= self.motion_time:
+                self.phase, self.outcome, self.travelled = OpenPhase.COMPLETE, 1, self.target
 
     def handle(self, command, payload):
         self.events.append((time.perf_counter(), self.slot, "write", command))
@@ -65,9 +68,10 @@ class BoardModel:
         elif command == OpenCommand.STATUS:
             armed = self.phase == OpenPhase.ACTIVE
             ready = self.phase in (OpenPhase.IDLE, OpenPhase.COMPLETE, OpenPhase.STOPPED)
-            flags = int(armed) | (6 if ready else 0)
+            faulted = self.phase == OpenPhase.FAULT
+            flags = int(armed) | (2 if ready else 0) | (4 if ready or faulted else 0)
             body = STATUS.pack(1, now, self.epoch, self.phase, self.started, 9 if armed else 1,
-                               flags, 0, self.outcome, self.target, self.travelled)
+                               flags, int(faulted), self.outcome, self.target, self.travelled)
         elif command == OpenCommand.PREPARE:
             self.epoch, self.target, *params = PREPARE.unpack(payload)
             self.phase, self.outcome, self.started, self.travelled = OpenPhase.PREPARED, 0, 0, 0.0
@@ -257,6 +261,148 @@ class UsbOpenLoopTest(unittest.TestCase):
         self.assertTrue(all(row["axis_state"] == 1 and not row["armed"] for row in snapshot["boards"]))
         self.until(group, lambda view: view["ready"])
         self.assertEqual(sum(data[2:] == ("write", OpenCommand.START_AT) for data in self.events), 6)
+
+    def test_only_one_registered_board_is_enough_for_single_motion(self):
+        self.ports[:] = self.ports[1:2]
+        group = self.link(ready=False)
+        serial = "000000000002"
+        self.assertTrue(group.select_single(serial))
+        ready = self.until(group, lambda view: view["single_ready"])
+        self.assertFalse(ready["ready"])
+        self.assertEqual(ready["single"]["port"], "COM2")
+        job = group.run_single(serial, DEFAULT_ROWS[1], 3000)
+        self.assertIsNotNone(job)
+        accepted = group.snapshot()
+        self.assertTrue(accepted["busy"])
+        self.assertEqual(accepted["job_id"], job)
+        self.assertEqual(accepted["run_serial"], serial)
+        self.assertFalse(group.select_single("000000000003"))
+        self.assertFalse(group.run(DEFAULT_ROWS, 3000))
+        self.assertIsNone(group.run_single(serial, DEFAULT_ROWS[0], 3000))
+        complete = self.until(group, lambda view: view["state"] == "complete")
+        self.assertFalse(complete["busy"])
+        self.assertEqual(complete["single"]["travelled_rad"], -12.5)
+        self.assertEqual(complete["single"]["axis_state"], 1)
+        self.assertFalse(complete["single"]["armed"])
+        self.assertEqual({slot for _, slot, _, _ in self.events}, {2})
+
+    def test_selected_unregistered_board_can_run_without_changing_registration(self):
+        config = json.loads(self.boards.read_text(encoding="utf-8"))
+        config["boards"][5]["serial"] = ""
+        self.boards.write_text(json.dumps(config), encoding="utf-8")
+        group = self.link(ready=False)
+        serial = "000000000006"
+        self.assertTrue(group.select_single(serial))
+        ready = self.until(group, lambda view: view["single_ready"])
+        self.assertIn(serial, ready["unregistered"])
+        self.assertEqual(ready["single"]["slot"], 0)
+        self.assertNotIn("dev-1", ready["single"]["transport_detail"])
+        self.assertFalse(ready["boards"][5]["serial"])
+        self.assertIsNotNone(group.run_single(serial, DEFAULT_ROWS[0], 3000))
+        self.until(group, lambda view: view["state"] == "complete")
+        writes = {slot for _, slot, op, cmd in self.events
+                  if op == "write" and OpenCommand.PREPARE <= cmd <= OpenCommand.STOP}
+        self.assertEqual(writes, {6})
+        self.assertTrue(group.select_single("000000000001"))
+        self.until(group, lambda view: view["single_ready"] and view["single"]["slot"] == 1)
+        self.assertTrue(all(stream.closed for stream in self.streams if stream.port == "COM6"))
+        self.assertEqual(json.loads(self.boards.read_text(encoding="utf-8")), config)
+
+    def test_single_monitor_reads_peers_but_motion_and_stop_only_use_target(self):
+        group = self.link()
+        self.devices[0].motion_time = 1
+        serial = "000000000001"
+        self.assertTrue(group.select_single(serial))
+        self.until(group, lambda view: view["single_ready"])
+        self.assertIsNotNone(group.run_single(serial, DEFAULT_ROWS[0], 3000))
+        self.until(group, lambda view: view["state"] == "running")
+        since = time.perf_counter()
+        time.sleep(0.52)
+        group.stop()
+        done = self.until(group, lambda view: view["state"] == "stopped")
+        self.assertTrue(done["stop_confirmed"])
+        self.assertEqual(done["single"]["axis_state"], 1)
+        self.assertFalse(done["single"]["armed"])
+        writes = {slot for _, slot, op, cmd in self.events
+                  if op == "write" and OpenCommand.PREPARE <= cmd <= OpenCommand.STOP}
+        self.assertEqual(writes, {1})
+        peer_status = {slot for stamp, slot, op, cmd in self.events
+                       if stamp >= since and op == "write" and cmd == OpenCommand.STATUS and slot != 1}
+        self.assertEqual(peer_status, set(range(2, 7)))
+
+    def test_single_drop_locks_out_motion_until_readback_and_never_restarts(self):
+        group = self.link()
+        self.devices[0].motion_time = 1
+        serial = "000000000001"
+        self.assertTrue(group.select_single(serial))
+        self.until(group, lambda view: view["single_ready"])
+        self.assertIsNotNone(group.run_single(serial, DEFAULT_ROWS[0], 3000))
+        self.until(group, lambda view: view["state"] == "running")
+        self.devices[0].unplugged = True
+        lost = self.until(group, lambda view: view["state"] == "fault")
+        self.assertTrue(lost["busy"])
+        self.assertFalse(lost["stop_confirmed"])
+        self.assertFalse(group.run(DEFAULT_ROWS, 3000))
+        self.assertIsNone(group.run_single(serial, DEFAULT_ROWS[0], 3000))
+        self.assertFalse(group.select_single("000000000002"))
+        self.devices[0].unplugged = False
+        recovered = self.until(group, lambda view: view["stop_confirmed"], seconds=3)
+        self.assertFalse(recovered["busy"])
+        self.assertFalse(recovered["single_ready"])
+        self.assertEqual(recovered["single"]["phase"], OpenPhase.FAULT)
+        self.assertEqual(recovered["single"]["axis_state"], 1)
+        self.assertFalse(recovered["single"]["armed"])
+        schedules = [(slot, cmd) for _, slot, op, cmd in self.events if op == "write" and cmd == OpenCommand.START_AT]
+        self.assertEqual(schedules, [(1, OpenCommand.START_AT)])
+
+    def test_single_schedule_rejection_never_supplies_first_heartbeat(self):
+        group = self.link()
+        serial = "000000000001"
+        self.assertTrue(group.select_single(serial))
+        self.until(group, lambda view: view["single_ready"])
+        self.devices[0].no_ack = OpenCommand.START_AT
+        self.assertIsNotNone(group.run_single(serial, DEFAULT_ROWS[0], 3000))
+        failed = self.until(group, lambda view: view["state"] == "fault")
+        self.assertTrue(failed["stop_confirmed"])
+        self.assertFalse(any(cmd == OpenCommand.HEARTBEAT for _, _, _, cmd in self.events))
+        self.assertEqual(self.devices[0].entered, [])
+
+    def test_single_terminal_snapshot_survives_later_link_loss(self):
+        group = self.link()
+        serial = "000000000001"
+        self.assertTrue(group.select_single(serial))
+        self.until(group, lambda view: view["single_ready"])
+        job = group.run_single(serial, (25, 20, 10, 1, 1), 3000)
+        self.assertIsNotNone(job)
+        complete = self.until(group, lambda view: view["state"] == "complete")["single_result"]
+        self.assertEqual(complete["travelled_rad"], 25)
+        self.devices[0].unplugged = True
+        lost = self.until(group, lambda view: not view["single"]["connected"])
+        self.assertEqual(lost["single_result"], complete)
+
+    def test_single_rejects_invalid_ranges_and_unverified_serials(self):
+        group = self.link()
+        serial = "000000000001"
+        self.assertTrue(group.select_single(serial))
+        self.until(group, lambda view: view["single_ready"])
+        for row in ((6000.00001, 20, 10, 1, 1), (25, -20, 10, 1, 1), (25, 451, 10, 1, 1),
+                    (25, 20, 1e-100, 1, 1), (float("nan"), 20, 10, 1, 1)):
+            with self.subTest(row=row), self.assertRaisesRegex(ValueError, "单杆"):
+                group.run_single(serial, row, 3000)
+        self.assertIsNone(group.run_single("000000000002", DEFAULT_ROWS[0], 3000))
+        self.assertFalse(any(cmd == OpenCommand.PREPARE for _, _, _, cmd in self.events))
+
+    def test_single_mismatched_firmware_identity_refuses_start(self):
+        self.ports[:] = self.ports[:1]
+        advertised = "00000000000A"
+        self.ports[0].serial_number = advertised
+        group = self.link(ready=False)
+        self.assertTrue(group.select_single(advertised))
+        invalid = self.until(group, lambda view: view["single"] and "序列号不符" in view["single"]["fault"])
+        self.assertFalse(invalid["single"]["connected"])
+        self.assertFalse(invalid["single_ready"])
+        self.assertIsNone(group.run_single(advertised, DEFAULT_ROWS[0], 3000))
+        self.assertFalse(any(cmd == OpenCommand.PREPARE for _, _, _, cmd in self.events))
 
 
 if __name__ == "__main__":

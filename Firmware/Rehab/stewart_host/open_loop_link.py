@@ -1,15 +1,16 @@
-"""Supervise a finite electrical-angle move across six V1.3 USB drives."""
+"""Supervise a finite electrical-angle move on one or six V1.3 USB drives."""
 
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from enum import IntEnum
 import math
+import re
 import secrets
 import struct
 import threading
 import time
 
-from platform_link import clock_ms, read_boards
+from platform_link import Board, clock_ms, read_boards
 from rh_transport import Command, CommandRejected, ProtocolError, RhSession
 from usb_link import DIAGNOSTICS, SCAN_PERIOD, UsbClient, UsbDirectory, usb_drivers
 
@@ -49,6 +50,7 @@ FIRST_HEARTBEAT_RESERVE = 0.035
 MAX_RTT = 0.030
 SYNC_MAX_AGE = 0.250
 MAX_MOVE_MS = 1_350_000
+USB_BACKGROUND_TIMEOUT = 0.080
 IO_ERRORS = (OSError, ProtocolError, CommandRejected)
 QUIESCENT_PHASES = (OpenPhase.IDLE, OpenPhase.COMPLETE, OpenPhase.STOPPED, OpenPhase.FAULT)
 
@@ -110,7 +112,7 @@ class OpenChannel:
         self.view = self._unavailable("未连接" if board.serial else "待登记")
 
     def _unavailable(self, fault):
-        return dict(slot=self.board.slot, serial=self.board.serial, connected=False, transport_detail="",
+        return dict(slot=self.board.slot, serial=self.board.serial, connected=False, transport_detail="", port="",
                     eligible=False, armed=None, quiescent=False, axis_state=None, fault=fault, phase=0,
                     epoch=0, started_tick=None, target_rad=None, travelled_rad=None, outcome=0)
 
@@ -144,7 +146,7 @@ class OpenChannel:
                 row.update(phase=phase, epoch=epoch, started_tick=started, axis_state=state, outcome=outcome,
                            armed=bool(flags & 1), eligible=bool(flags & 2), quiescent=bool(flags & 4),
                            target_rad=target, travelled_rad=travelled)
-            row.update(connected=True, transport_detail=self.client.detail)
+            row.update(connected=True, transport_detail=self.client.detail, port=self.client.stream.port)
             self.updated, self.view = after, row
         except IO_ERRORS as exc:
             self.offset_ms = None
@@ -185,9 +187,17 @@ class OpenLoopLink:
         self.cancel = threading.Event()
         self.shutdown = threading.Event()
         self.pending = None
+        self.job_active = False
+        self.job_id = None
+        self.run_serial = ""
+        self.job_epoch = None
+        self.single_result = None
+        self.wanted_single = ""
+        self.single = None
+        self.other_polls = {}
         self.state = "offline"
         self.stop_confirmed = True
-        self.unknown_stop_since = None
+        self.unknown_stop = None
         self._publish("尚未连接")
 
     def start(self):
@@ -203,57 +213,115 @@ class OpenLoopLink:
 
     def stop(self):
         with self.lock:
-            self.pending = None
             self.cancel.set()
         self.wake.set()
 
-    def run(self, rows, duration_ms):
+    @staticmethod
+    def _validate(rows, count, duration_ms, label):
         try:
             rows = tuple(tuple(map(float, row)) for row in rows)
-            if len(rows) != 6 or not isinstance(duration_ms, int) or not 0 < duration_ms <= MAX_MOVE_MS:
+            if len(rows) != count or type(duration_ms) is not int or not 0 < duration_ms <= MAX_MOVE_MS:
                 raise ValueError
+            if any(len(row) != 5 or abs(row[0]) > 6000 or abs(row[1]) > 450 for row in rows):
+                raise ValueError
+            # Validate the actual float32 values consumed by the board.
+            rows = tuple(PREPARE.unpack(PREPARE.pack(1, *row, duration_ms))[1:-1] for row in rows)
             if all(not row[0] for row in rows):
                 raise ValueError
-            for row in rows:
-                angle, velocity, acceleration, current, ramp = row
-                if not all(map(math.isfinite, row)):
+            for angle, velocity, acceleration, current, ramp in rows:
+                if not all(map(math.isfinite, (angle, velocity, acceleration, current, ramp))):
                     raise ValueError
                 if angle:
                     if not (math.copysign(1, angle) == math.copysign(1, velocity)
                             and 0 < abs(velocity) <= 450 and abs(angle) <= 6000
                             and acceleration > 0 and current > 0 and ramp > 0):
                         raise ValueError
-                elif any(row):
+                elif any((velocity, acceleration, current, ramp)):
                     raise ValueError
-                PREPARE.pack(1, *row, duration_ms)
-        except (ValueError, TypeError, OverflowError, IndexError, struct.error):
-            raise ValueError("六路开环参数无效") from None
+        except (ValueError, TypeError, OverflowError, struct.error):
+            raise ValueError(f"{label}开环参数无效") from None
+        return rows
+
+    def select_single(self, serial):
+        serial = serial.upper()
+        if serial and not re.fullmatch("[0-9A-F]{12}", serial):
+            raise ValueError("序列号应为 12 位十六进制字符串")
         with self.lock:
-            if not self.view["ready"] or self.pending is not None or self.cancel.is_set() or self.shutdown.is_set():
+            if serial == self.wanted_single:
+                return True
+            if self.view["busy"] or self.shutdown.is_set():
                 return False
-            self.pending = rows, duration_ms
-            self.view["ready"] = False
+            self.wanted_single = serial
+            self.view.update(single=None, single_ready=False)
         self.wake.set()
         return True
+
+    def run_single(self, serial, row, duration_ms):
+        rows = self._validate((row,), 1, duration_ms, "单杆")
+        serial = serial.upper()
+        if not serial:
+            return None
+        return self._queue(rows, duration_ms, serial)
+
+    def run(self, rows, duration_ms):
+        rows = self._validate(rows, 6, duration_ms, "六路")
+        return self._queue(rows, duration_ms, "") is not None
+
+    def _queue(self, rows, duration_ms, serial):
+        with self.lock:
+            ready = (self.view["single_ready"] and self.wanted_single == serial) if serial else self.view["ready"]
+            if not ready or self.view["busy"] or self.cancel.is_set() or self.shutdown.is_set():
+                return None
+            self.job_id = (self.job_id or 0) + 1
+            self.run_serial = serial
+            self.job_active = True
+            self.pending = rows, duration_ms
+            self.single_result = None
+            self.view.update(ready=False, single_ready=False, busy=True, run_serial=serial, job_id=self.job_id,
+                             single_result=None, state="preparing", reason="等待启动确认")
+            job_id = self.job_id
+        self.wake.set()
+        return job_id
 
     def snapshot(self):
         with self.lock:
             snapshot = {**self.view, "boards": [dict(row) for row in self.view["boards"]]}
+            for key in ("single", "single_result"):
+                if snapshot[key] is not None:
+                    snapshot[key] = dict(snapshot[key])
         serials, error = self.directory.snapshot()
         snapshot["unregistered"] = tuple(sorted(serials - self.registered))
         if error and snapshot["state"] in ("offline", "idle"):
             snapshot["reason"] = error
         return snapshot
 
-    def _ready(self):
+    @staticmethod
+    def _ready(channels):
         now = now_s()
-        return self.stop_confirmed and all(channel.can_start(now) for channel in self.channels)
+        return all(channel.can_start(now) for channel in channels)
 
-    def _publish(self, reason=""):
+    def _publish(self, reason="", *, finish_job=False):
         with self.lock:
-            ready = (self.state in ("idle", "complete", "stopped", "fault") and self._ready()
-                     and self.pending is None and not self.cancel.is_set())
-            self.view = dict(state=self.state, ready=ready, reason=reason, stop_confirmed=self.stop_confirmed,
+            if finish_job:
+                if self.run_serial:
+                    row = self.single.view.copy()
+                    if row["epoch"] != self.job_epoch:
+                        for key in ("target_rad", "travelled_rad", "started_tick"):
+                            row[key] = None
+                    self.single_result = dict(row, result=self.state, reason=reason)
+                self.job_active = False
+            busy = self.job_active or not self.stop_confirmed
+            available = (not busy and self.state != "offline"
+                         and not self.cancel.is_set() and not self.shutdown.is_set())
+            selected = self.single if self.single and self.single.board.serial == self.wanted_single else None
+            state = "preparing" if self.pending is not None else self.state
+            if self.pending is not None:
+                reason = "等待启动确认"
+            self.view = dict(state=state, ready=available and self._ready(self.channels),
+                             reason=reason, stop_confirmed=self.stop_confirmed, busy=busy,
+                             single=selected.view.copy() if selected else None,
+                             single_ready=bool(available and selected and self._ready((selected,))),
+                             run_serial=self.run_serial, job_id=self.job_id, single_result=self.single_result,
                              boards=[channel.view.copy() for channel in self.channels])
 
     def _parallel(self, call, arguments, deadline, *, early=True):
@@ -279,93 +347,108 @@ class OpenLoopLink:
         return self._parallel(OpenChannel.call, [(ch, (command, payload)) for ch, payload in values], deadline,
                               early=early)
 
-    def _poll(self, reconnect, deadline=None, *, early=True):
-        return self._parallel(OpenChannel.poll, [(ch, (reconnect,)) for ch in self.channels], deadline, early=early)
+    def _poll(self, channels, reconnect, deadline=None, *, early=True):
+        return self._parallel(OpenChannel.poll, [(ch, (reconnect,)) for ch in channels], deadline, early=early)
 
     @staticmethod
     def _require(problems, stage):
         if problems:
             slot, detail = problems[0]
-            raise GroupFault(f"{stage} · 通道 {slot} · {detail}")
+            target = f"通道 {slot}" if slot else "未登记单杆"
+            raise GroupFault(f"{stage} · {target} · {detail}")
 
-    def _confirm_stop(self, epoch):
+    def _confirm_stop(self, epoch, channels):
         since = now_s()
-        self._broadcast(OpenCommand.STOP, [(ch, EPOCH.pack(epoch)) for ch in self.channels],
+        self._broadcast(OpenCommand.STOP, [(ch, EPOCH.pack(epoch)) for ch in channels],
                         since + 0.080, early=False)
         until = since + 0.450
         while now_s() < until:
-            self._poll(False, min(until, now_s() + 0.055), early=False)
-            if all(channel.is_still(since) for channel in self.channels):
+            self._poll(channels, False, min(until, now_s() + 0.055), early=False)
+            if all(channel.is_still(since) for channel in channels):
                 return True
             time.sleep(0.015)
-        self.unknown_stop_since = since
+        self.unknown_stop = (since, channels)
         return False
 
-    def _run_group(self, rows, duration_ms):
-        self._poll(True)
+    def _run_job(self, rows, duration_ms, channels, label):
+        self.job_epoch = None
+        self._poll(channels, True)
         if self.cancel.is_set():
             self.state = "stopped"
             return "启动已取消"
-        if not self._ready():
+        if not self._ready(channels):
             self.state = "fault"
-            return "六路板卡状态或时钟校准已变化"
-        epoch = secrets.randbelow(0xFFFFFFFF) + 1
-        group = [(ch, EPOCH.pack(epoch)) for ch in self.channels]
+            return f"{label}板卡状态或时钟校准已变化"
+        epoch = self.job_epoch = secrets.randbelow(0xFFFFFFFF) + 1
+        group = [(ch, EPOCH.pack(epoch)) for ch in channels]
         self.state = "preparing"
-        self._publish("等待六路准备确认")
-        why = ""
+        self._publish(f"等待{label}准备确认")
         try:
-            prep = [(ch, PREPARE.pack(epoch, *row, duration_ms)) for ch, row in zip(self.channels, rows)]
+            prep = [(ch, PREPARE.pack(epoch, *row, duration_ms)) for ch, row in zip(channels, rows)]
             self._require(self._broadcast(OpenCommand.PREPARE, prep, now_s() + 0.075), "准备失败")
             if self.cancel.is_set():
                 raise GroupFault("启动已取消")
             due = now_s() + START_LEAD
             schedule = [(ch, START_AT.pack(epoch, (clock_ms(due) + ch.offset_ms) & 0xFFFFFFFF))
-                        for ch in self.channels]
+                        for ch in channels]
             self._require(self._broadcast(OpenCommand.START_AT, schedule, due - START_RESERVE), "定时启动失败")
             self.state = "scheduled"
-            self._publish("六路已确认启动计划")
+            self._publish(f"{label}已确认启动计划")
             self._monitor(epoch, group, due, duration_ms)
         except GroupFault as exc:
             why = str(exc)
-        if not why:
-            self.state = "complete"
-            return "本组电角指令已完成"
-        self.state = "stopping"
-        self._publish(f"{why} · 正在确认六路停止")
-        self.stop_confirmed = self._confirm_stop(epoch)
-        self.state = "stopped" if self.cancel.is_set() and self.stop_confirmed else "fault"
-        return f"{why} · {'已停止' if self.stop_confirmed else '停止未确认'}"
+            self.state = "stopping"
+            self._publish(f"{why} · 正在确认{label}停止")
+            self.stop_confirmed = self._confirm_stop(epoch, channels)
+            self.state = "stopped" if self.cancel.is_set() and self.stop_confirmed else "fault"
+            return f"{why} · {'已停止' if self.stop_confirmed else '停止未确认'}"
+        self.state = "complete"
+        return f"{label}电角指令已完成"
+
+    def _watch_other_channels(self, channel, now):
+        for other in self.channels:
+            if other is channel:
+                continue
+            previous = self.other_polls.get(other)
+            if previous is not None and not previous.done():
+                continue
+            self.other_polls[other] = self.workers[other].submit(
+                other.poll, True, now + USB_BACKGROUND_TIMEOUT)
 
     def _monitor(self, epoch, group, due, duration_ms):
         next_beat = now_s()
         until = due + duration_ms / 1000.0 + SYNC_MAX_AGE
         recipients = group
+        channels = tuple(ch for ch, _ in group)
+        next_read_only = 0.0
         first_heartbeat = True
         while not self.cancel.is_set():
             now = now_s()
             if now >= until:
-                raise GroupFault("本组运行超时")
+                raise GroupFault("运行超时")
             deadline = next_beat + HEARTBEAT_PERIOD
             beat_deadline = min(deadline, due - FIRST_HEARTBEAT_RESERVE) if first_heartbeat else deadline
             if first_heartbeat and now >= beat_deadline:
                 raise GroupFault("已超过首个组心跳发送窗口")
             self._require(self._broadcast(OpenCommand.HEARTBEAT, recipients, beat_deadline), "组心跳失败")
             first_heartbeat = False
-            self._require(self._poll(False, deadline), "状态回读失败")
+            self._require(self._poll(channels, False, deadline), "状态回读失败")
             active = []
             for channel, payload in group:
                 row = channel.view
                 if row["epoch"] != epoch or row["fault"]:
-                    raise GroupFault(f"通道 {channel.board.slot} · {row['fault'] or '运行批次不符'}")
+                    self._require([(channel.board.slot, row["fault"] or "运行批次不符")], "运行故障")
                 if row["phase"] in (OpenPhase.SCHEDULED, OpenPhase.ACTIVE):
                     active.append((channel, payload))
                 elif (row["phase"] != OpenPhase.COMPLETE or row["outcome"] != COMPLETE
                       or not channel.is_still(now)):
-                    raise GroupFault(f"通道 {channel.board.slot} · 板端提前结束或停机未确认")
+                    self._require([(channel.board.slot, "板端提前结束或停机未确认")], "运行故障")
             if not active:
                 return
             recipients = active
+            if len(channels) == 1 and now >= next_read_only:
+                self._watch_other_channels(channels[0], now)
+                next_read_only = now + SCAN_PERIOD
             if now_s() >= due:
                 self.state = "running"
             self._publish("运行中" if self.state == "running" else "等待计划启动")
@@ -373,32 +456,57 @@ class OpenLoopLink:
             self.cancel.wait(max(0.0, next_beat - now_s()))
         raise GroupFault("操作员请求停止")
 
+    def _update_single(self, serial, executor):
+        if self.single is not None:
+            if self.single.board.serial == serial:
+                return
+            if not self.single.board.slot:
+                # A timed-out poll can still be completing on this executor.
+                executor.submit(self.single.client.close).result()
+                del self.workers[self.single]
+            self.single = None
+        if serial:
+            self.single = next((ch for ch in self.channels if ch.board.serial == serial), None)
+            if self.single is None:
+                self.single = OpenChannel(Board(0, serial), self.directory)
+                self.workers[self.single] = executor
+
     def _loop(self):
-        reason = "等待六路板卡"
+        reason = "等待板卡"
         try:
             with ExitStack() as stack:
                 self.workers = {ch: stack.enter_context(ThreadPoolExecutor(
                     max_workers=1, thread_name_prefix=f"stewart-open-{ch.board.slot}")) for ch in self.channels}
+                single_worker = stack.enter_context(ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="stewart-open-unregistered"))
                 while not self.shutdown.is_set():
                     self.wake.clear()
                     with self.lock:
                         pending, self.pending = self.pending, None
-                        if self.cancel.is_set():
-                            pending = None
+                        serial, run_serial = self.wanted_single, self.run_serial
+                        if pending is None:
                             self.cancel.clear()
+                    self._update_single(serial, single_worker)
                     if pending is not None:
-                        reason = self._run_group(*pending)
+                        channels = (self.single,) if run_serial else self.channels
+                        reason = self._run_job(*pending, channels, "单杆" if run_serial else "六路")
                     else:
-                        self._poll(True)
+                        wait(self.other_polls.values())
+                        self.other_polls.clear()
+                        channels = self.channels
+                        if self.single is not None and not self.single.board.slot:
+                            channels = (*channels, self.single)
+                        self._poll(channels, True)
                         if self.state == "offline":
                             self.state, reason = "idle", ""
-                        if self.unknown_stop_since is not None and all(
-                                ch.is_still(self.unknown_stop_since) for ch in self.channels):
-                            self.stop_confirmed = True
-                            self.unknown_stop_since = None
-                            reason = "此前停机未确认 · 已读回六路待机和 PWM 关闭"
-                    self._publish(reason)
+                        if self.unknown_stop is not None:
+                            since, participants = self.unknown_stop
+                            if all(ch.is_still(since) for ch in participants):
+                                self.stop_confirmed = True
+                                self.unknown_stop = None
+                                reason = "此前停机未确认 · 已读回参与板卡待机和 PWM 关闭"
+                    self._publish(reason, finish_job=pending is not None)
                     self.wake.wait(0.100)
         finally:
-            for channel in self.channels:
+            for channel in {*self.channels, self.single} - {None}:
                 channel.client.close()

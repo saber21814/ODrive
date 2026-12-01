@@ -170,12 +170,15 @@ class OpenLoopPanel(ttk.Frame):
                            direction=self.direction.get(), goals=targets, sample=None)
 
     def paint(self, sample):
-        state = sample.get("state", "offline")
+        single_run = bool(sample.get("run_serial"))
+        state = sample.get("state", "offline") if not single_run else "idle"
         rows = {row["slot"]: row for row in sample.get("boards", ())}
         registered = sum(bool(row.get("serial")) for row in rows.values())
         connected = sum(bool(row.get("connected")) for row in rows.values())
         self.app.summary.set(f"USB 自动连接 · 开环 · 已登记 {registered}/6 · 已连接 {connected}/6")
-        reason = " · ".join(dict.fromkeys(detail for detail in (sample.get("reason"), self.preview_error) if detail))
+        details = (("单杆试验占用 USB 运动" if sample.get("busy") else "") if single_run else sample.get("reason"),
+                   self.preview_error)
+        reason = " · ".join(dict.fromkeys(detail for detail in details if detail))
         if sample.get("unregistered"):
             reason += "  待登记 USB · " + "、".join(sample["unregistered"])
         self.message.set(f"{STATES.get(state, state)}  {reason}")
@@ -188,15 +191,16 @@ class OpenLoopPanel(ttk.Frame):
             self.table.item(str(slot), values=(slot, row.get("serial") or configured or "—", link,
                 text_number(proposed), text_number(row.get("target_rad")), text_number(row.get("travelled_rad")),
                 row.get("axis_state") if row.get("axis_state") is not None else "—", armed, row.get("fault") or "—"))
-        if self.record and (state in ACTIVE or (state in ("complete", "stopped", "fault") and self.record["sample"] is None)
-                            or (self.record["sample"] and self.record["sample"].get("state") in ACTIVE)):
+        if not single_run and self.record and (
+                state in ACTIVE or (state in ("complete", "stopped", "fault") and self.record["sample"] is None)
+                or (self.record["sample"] and self.record["sample"].get("state") in ACTIVE)):
             self.record["sample"] = sample
         self.start_button.state(["!disabled"] if sample.get("ready") and self.preview and not self.app.closing else ["disabled"])
-        self.settings_button.state(["disabled"] if state in ACTIVE or self.app.closing else ["!disabled"])
+        self.settings_button.state(["disabled"] if sample.get("busy") or self.app.closing else ["!disabled"])
         self.export_button.state(["!disabled"] if self.record and self.record["sample"] else ["disabled"])
 
     def edit_settings(self):
-        if self.app.link and self.app.link.snapshot().get("state") in ACTIVE:
+        if self.app.link and self.app.link.snapshot().get("busy"):
             return
         dialog = tk.Toplevel(self)
         dialog.title("板卡登记与开环参数")
@@ -215,6 +219,11 @@ class OpenLoopPanel(ttk.Frame):
             ttk.Label(frame, text=f"杆 {slot}").grid(row=slot, column=0)
             values = [tk.StringVar(value=str(row.get(key, ""))) for key in keys]
             fields.append(values)
+            def clear_actuator_values(*_, fields=values):
+                for field in fields[1:]:
+                    field.set("")
+
+            values[0].trace_add("write", clear_actuator_values)
             for column, variable in enumerate(values, 1):
                 ttk.Entry(frame, textvariable=variable, width=18 if column == 1 else 11).grid(
                     row=slot, column=column, padx=5, pady=3)
@@ -226,6 +235,9 @@ class OpenLoopPanel(ttk.Frame):
         ttk.Label(frame, textvariable=status, wraplength=540).grid(row=8, column=0, columnspan=5, sticky="w", pady=8)
 
         def save():
+            if self.app.link and self.app.link.snapshot().get("busy"):
+                status.set("请先确认正在进行的试验已停止")
+                return
             try:
                 settings = deepcopy(self.settings)
                 settings["boards"] = []

@@ -8,12 +8,13 @@ import time
 import tkinter as tk
 from tkinter import ttk
 
-from open_loop_panel import ACTIVE, OpenLoopPanel
+from open_loop_panel import OpenLoopPanel
+from single_rod_panel import SingleRodPanel
 from vision import CameraWorker, read_imu
 
 
 APP_DIR = Path(__file__).resolve().parent
-VERSION = "FOC-stewart-USB-open-loop"
+VERSION = "FOC-stewart-USB-single-rod"
 USB_VIEW, ETHERNET_VIEW, SIM_VIEW = "实机 USB", "实机网口", "仿真"
 BG, PANEL, INK, MUTED = "#e9eff3", "#ffffff", "#163142", "#526978"
 NAVY, TEAL, RED = "#142b38", "#096d68", "#ac3041"
@@ -58,6 +59,7 @@ class DesktopApp:
         self.closing = False
         self.imu = None
         self.sample = {}
+        self.usb_retiring = None
         self.notice = tk.StringVar(value="")
         self.summary = tk.StringVar()
         self.status = tk.StringVar()
@@ -128,14 +130,18 @@ class DesktopApp:
         self._board_table(main)
         ttk.Label(main, textvariable=self.notice, style="Footer.TLabel", wraplength=900).grid(
             row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
-        self.open_panel = OpenLoopPanel(self.root, self)
+        self.usb_tabs = ttk.Notebook(self.root)
+        self.open_panel = OpenLoopPanel(self.usb_tabs, self)
+        self.single_panel = SingleRodPanel(self.usb_tabs, self)
+        self.usb_tabs.add(self.open_panel, text="六路联动")
+        self.usb_tabs.add(self.single_panel, text="单杆调试")
 
     def _select_layout(self):
         if self.view.get() == USB_VIEW:
             self.motion_panel.pack_forget()
-            self.open_panel.pack(fill="both", expand=True)
+            self.usb_tabs.pack(fill="both", expand=True)
         else:
-            self.open_panel.pack_forget()
+            self.usb_tabs.pack_forget()
             self.motion_panel.pack(fill="both", expand=True)
 
     def _display(self, parent):
@@ -213,13 +219,14 @@ class DesktopApp:
         self.status.set("选择水平升降或沿边滚球")
 
     def switch_view(self, _event=None):
-        if self.active_view == USB_VIEW and self.link is not None and self.view.get() != USB_VIEW:
-            if self.link.snapshot().get("state") in ACTIVE:
-                self.view.set(USB_VIEW)
-                self.notice.set("请先停止开环试验并核对六路状态")
-                return
+        if self.active_view == USB_VIEW and self.link is not None and self.link.snapshot().get("busy"):
+            self.view.set(USB_VIEW)
+            self.notice.set("请先停止开环试验并确认 PWM 已关闭")
+            return
         self.stop()
         if self.link is not None:
+            if self.active_view == USB_VIEW:
+                self.usb_retiring = self.link.thread
             self.link.close()
             self.link = None
         self.simulation = None
@@ -241,10 +248,9 @@ class DesktopApp:
             return
         try:
             if self.view.get() == USB_VIEW:
-                from open_loop_link import OpenLoopLink
-
                 self.open_panel.load()
-                self.link = OpenLoopLink(self.args.boards)
+                self._connect_usb()
+                return
             else:
                 from platform_link import GroupLink
 
@@ -252,8 +258,6 @@ class DesktopApp:
             self.link.start()
         except (OSError, ValueError, KeyError, TypeError, ImportError) as error:
             self.sample = {"reason": f"无法启动板卡连接 · {error}"}
-            return
-        if self.view.get() == USB_VIEW:
             return
         try:
             self.platform = self.motion.Platform(self.config, require_measured=True)
@@ -264,6 +268,24 @@ class DesktopApp:
                 self.platform = None
         except ValueError:
             self.platform = None
+
+    def _connect_usb(self):
+        if self.closing or self.view.get() != USB_VIEW or self.link is not None:
+            return
+        if self.usb_retiring is not None and self.usb_retiring.is_alive():
+            self.root.after(25, self._connect_usb)
+            return
+        self.usb_retiring = None
+        try:
+            from open_loop_link import OpenLoopLink
+
+            link = OpenLoopLink(self.args.boards)
+            link.start()
+            self.link = link
+            if self.single_panel.serial:
+                link.select_single(self.single_panel.serial)
+        except (OSError, ValueError, KeyError, TypeError, ImportError) as error:
+            self.sample = {"reason": f"无法启动板卡连接 · {error}"}
 
     def connect_camera(self):
         if self.camera is not None:
@@ -403,11 +425,15 @@ class DesktopApp:
             self._sim_view()
         elif view == USB_VIEW:
             self.open_panel.paint(self.sample)
+            self.single_panel.paint(self.sample)
         else:
             self._hardware_view()
         self.lift_button.state(["!disabled"] if self._button_ready("lift") else ["disabled"])
         self.ball_button.state(["!disabled"] if self._button_ready("ball") else ["disabled"])
         self.camera_button.state(["!disabled"] if view == ETHERNET_VIEW and self.link is not None else ["disabled"])
+        single_tab = view == USB_VIEW and self.usb_tabs.select() == str(self.single_panel)
+        single_stop = bool(self.sample.get("run_serial")) if self.sample.get("busy") else single_tab
+        self.stop_button.configure(text="停止单杆" if view == USB_VIEW and single_stop else "全组停止")
         self.stop_button.state(["!disabled"] if self.link is not None or view == SIM_VIEW else ["disabled"])
 
     def _button_ready(self, mode):
@@ -674,7 +700,12 @@ def main(argv=None):
             assert app.lift_button.instate(["disabled"])
             assert app.ball_button.instate(["disabled"])
             assert app.open_panel.start_button.instate(["disabled"])
-            assert app.open_panel.winfo_manager() == "pack" and not app.motion_panel.winfo_manager()
+            assert app.usb_tabs.winfo_manager() == "pack" and not app.motion_panel.winfo_manager()
+            assert app.usb_tabs.select() == str(app.open_panel)
+            app.usb_tabs.select(app.single_panel)
+            app.redraw()
+            assert app.single_panel.start_button.instate(["disabled"])
+            assert app.stop_button.cget("text") == "停止单杆"
             app.close()
             print("FOC-stewart Tk simulation smoke passed")
         else:
