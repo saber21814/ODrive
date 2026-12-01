@@ -430,3 +430,12 @@ The Stage 6 runtime passed 1,375 checks and Stage 2 passed 126. The Windows host
 passed 32 tests and the Tk launch check. Both test suites used simulated hardware.
 The V1.3 full image built with ARM GCC and the application range is separate from NVM.
 No device or mechanical acceptance is recorded here.
+
+### 2026-12-01 Single-rod host and Windows CDC review
+
+Independent review of the host-only changes in `902ad777` and `5e01fa0a`
+checked selected-board ownership, group interlocks, idle and PWM stop readback,
+and request deadlines with fixed Windows CDC port timeouts. The Windows host
+passed 44 automated tests and the Tk launch check. The new board returned IDLE
+and PWM off over COM17 during a read-only check. This host update keeps the
+firmware, historical manifests and build checker intact.
