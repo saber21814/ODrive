@@ -8,6 +8,7 @@ import time
 import tkinter as tk
 from tkinter import ttk
 
+from native_faults import CLEAR_COMMAND_TIMEOUT
 from open_loop_panel import OpenLoopPanel
 from single_rod_panel import SingleRodPanel
 from vision import CameraWorker, read_imu
@@ -546,8 +547,11 @@ class DesktopApp:
         self.stop()
         active = self.link
         if active is not None:
+            # An in-flight native clear has its own subprocess deadline. Keep
+            # the host alive for it to finish or kill and reap the child.
+            clearing = self.active_view == USB_VIEW and active.snapshot().get("clearing")
             active.close()
-            deadline = time.monotonic() + 1.5
+            deadline = time.monotonic() + 1.5 + (CLEAR_COMMAND_TIMEOUT if clearing else 0)
 
             def finish():
                 thread = active.thread
@@ -705,6 +709,7 @@ def main(argv=None):
             app.usb_tabs.select(app.single_panel)
             app.redraw()
             assert app.single_panel.start_button.instate(["disabled"])
+            assert app.single_panel.clear_button.instate(["disabled"])
             assert app.stop_button.cget("text") == "停止单杆"
             app.close()
             print("FOC-stewart Tk simulation smoke passed")

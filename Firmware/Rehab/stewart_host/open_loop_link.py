@@ -187,6 +187,9 @@ class OpenLoopLink:
         self.cancel = threading.Event()
         self.shutdown = threading.Event()
         self.pending = None
+        self.pending_clear = None
+        self.clearing = False
+        self.clear_notice = ""
         self.job_active = False
         self.job_id = None
         self.run_serial = ""
@@ -252,7 +255,22 @@ class OpenLoopLink:
             if self.view["busy"] or self.shutdown.is_set():
                 return False
             self.wanted_single = serial
-            self.view.update(single=None, single_ready=False)
+            self.clear_notice = ""
+            self.view.update(single=None, single_ready=False, single_clear_ready=False, clear_notice="")
+        self.wake.set()
+        return True
+
+    def clear_single(self, serial, action):
+        serial = serial.upper()
+        with self.lock:
+            if (not self.view["single_clear_ready"] or self.wanted_single != serial
+                    or self.view["busy"] or self.cancel.is_set() or self.shutdown.is_set()):
+                return False
+            self.pending_clear = serial, action
+            self.clearing = True
+            self.clear_notice = "正在清故障并读回板端状态"
+            self.view.update(busy=True, ready=False, single_ready=False, single_clear_ready=False,
+                             clearing=True, clear_notice=self.clear_notice)
         self.wake.set()
         return True
 
@@ -277,7 +295,8 @@ class OpenLoopLink:
             self.job_active = True
             self.pending = rows, duration_ms
             self.single_result = None
-            self.view.update(ready=False, single_ready=False, busy=True, run_serial=serial, job_id=self.job_id,
+            self.clear_notice = ""
+            self.view.update(single_clear_ready=False, clear_notice="", ready=False, single_ready=False, busy=True, run_serial=serial, job_id=self.job_id,
                              single_result=None, state="preparing", reason="等待启动确认")
             job_id = self.job_id
         self.wake.set()
@@ -300,7 +319,7 @@ class OpenLoopLink:
         now = now_s()
         return all(channel.can_start(now) for channel in channels)
 
-    def _publish(self, reason="", *, finish_job=False):
+    def _publish(self, reason="", *, finish_job=False, clear_done=None):
         with self.lock:
             if finish_job:
                 if self.run_serial:
@@ -310,7 +329,10 @@ class OpenLoopLink:
                             row[key] = None
                     self.single_result = dict(row, result=self.state, reason=reason)
                 self.job_active = False
-            busy = self.job_active or not self.stop_confirmed
+            if clear_done is not None:
+                self.clearing = False
+                self.clear_notice = clear_done
+            busy = self.job_active or self.clearing or not self.stop_confirmed
             available = (not busy and self.state != "offline"
                          and not self.cancel.is_set() and not self.shutdown.is_set())
             selected = self.single if self.single and self.single.board.serial == self.wanted_single else None
@@ -321,6 +343,8 @@ class OpenLoopLink:
                              reason=reason, stop_confirmed=self.stop_confirmed, busy=busy,
                              single=selected.view.copy() if selected else None,
                              single_ready=bool(available and selected and self._ready((selected,))),
+                             single_clear_ready=bool(available and selected and selected.is_still(now_s() - SYNC_MAX_AGE)),
+                             clearing=self.clearing, clear_notice=self.clear_notice,
                              run_serial=self.run_serial, job_id=self.job_id, single_result=self.single_result,
                              boards=[channel.view.copy() for channel in self.channels])
 
@@ -369,6 +393,27 @@ class OpenLoopLink:
             time.sleep(0.015)
         self.unknown_stop = (since, channels)
         return False
+
+    def _run_clear(self, serial, action):
+        channel = self.single
+        since = now_s()
+        self._poll((channel,), True)
+        if self.shutdown.is_set() or self.cancel.is_set():
+            return "清故障已取消"
+        if channel.board.serial != serial or not channel.is_still(since):
+            return "清故障未执行 · 未确认所选板卡处于待机且 PWM 关闭"
+        detail = ""
+        try:
+            detail = action(serial)
+        except (OSError, RuntimeError, ValueError) as error:
+            detail = f"清故障未确认 · {error}"
+        since = now_s()
+        self._poll((channel,), True)
+        if not channel.is_still(since):
+            return f"{detail} · 未读回待机状态"
+        if channel.view["fault"]:
+            return f"{detail} · 板端故障 {channel.view['fault']}"
+        return detail or "已读回，板端无故障"
 
     def _run_job(self, rows, duration_ms, channels, label):
         self.job_epoch = None
@@ -483,13 +528,19 @@ class OpenLoopLink:
                     self.wake.clear()
                     with self.lock:
                         pending, self.pending = self.pending, None
+                        pending_clear, self.pending_clear = self.pending_clear, None
                         serial, run_serial = self.wanted_single, self.run_serial
-                        if pending is None:
+                        if pending is None and pending_clear is None:
                             self.cancel.clear()
                     self._update_single(serial, single_worker)
+                    clear_done = None
                     if pending is not None:
                         channels = (self.single,) if run_serial else self.channels
                         reason = self._run_job(*pending, channels, "单杆" if run_serial else "六路")
+                    elif pending_clear is not None:
+                        wait(self.other_polls.values())
+                        self.other_polls.clear()
+                        clear_done = self._run_clear(*pending_clear)
                     else:
                         wait(self.other_polls.values())
                         self.other_polls.clear()
@@ -505,7 +556,7 @@ class OpenLoopLink:
                                 self.stop_confirmed = True
                                 self.unknown_stop = None
                                 reason = "此前停机未确认 · 已读回参与板卡待机和 PWM 关闭"
-                    self._publish(reason, finish_job=pending is not None)
+                    self._publish(reason, finish_job=pending is not None, clear_done=clear_done)
                     self.wake.wait(0.100)
         finally:
             for channel in {*self.channels, self.single} - {None}:

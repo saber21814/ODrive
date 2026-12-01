@@ -439,3 +439,11 @@ and request deadlines with fixed Windows CDC port timeouts. The Windows host
 passed 44 automated tests and the Tk launch check. The new board returned IDLE
 and PWM off over COM17 during a read-only check. This host update keeps the
 firmware, historical manifests and build checker intact.
+
+### 2026-12-01 USB single-rod fault recovery
+
+Reviewed the selected-board identity, idle/PWM and bus-voltage gates, exclusion
+against motion jobs, and USB readback after native Fibre fault clearing. The
+single-rod host can explicitly clear a recovered board without firmware changes.
+Bench readback on `2065378F4247` at 23.803 V confirmed cleared faults, IDLE,
+PWM off, and a ready indication. No motion request was issued by this check.

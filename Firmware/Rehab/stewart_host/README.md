@@ -22,6 +22,8 @@ Windows 上位机使用 Tkinter、NumPy、SciPy 和 pySerial。「实机网口�
 
 单杆页读取本机登记文件中可选的 `rl_reference_by_serial`。按目标序列号记录 `source_serial`、`resistance_ohm`、`inductance_mh` 和 `status`。板上 R/L 通过现有 USB Fibre 调试工具写入和回读，确认实际试动后再保存并重连验证。沿用历史值时在记录中标明供体板和验证阶段。
 
+仅接 USB 时可能留下母线欠压故障。恢复电机电源后，在单杆页选择对应序列号并点击「清故障」。程序通过原生 USB Fibre 核对板卡序列号、母线、急停和待机状态，完成后读回故障。清错后需手动点击「启动单杆」。现场版的 `boards.json` 通过 `firmware_repo` 指向含有 `tools/odrive` 的固件仓库。
+
 ## 网口联动
 
 已有网口台架可继续使用「实机网口」。通道 1–6 的 TCP 地址为 `192.168.11.21–26:39400`，电脑网口用 `192.168.11.10/24`。同一块板只允许一个平台控制会话。

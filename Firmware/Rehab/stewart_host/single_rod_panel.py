@@ -8,6 +8,7 @@ import struct
 import tkinter as tk
 from tkinter import filedialog, ttk
 
+from native_faults import clear_board
 from open_loop_link import MAX_MOVE_MS
 from open_loop_panel import ACTIVE, STATES, save_settings, text_number
 
@@ -98,6 +99,8 @@ class SingleRodPanel(ttk.Frame):
         self.start_button.grid(row=5, column=0, pady=(12, 0), sticky="w")
         self.stop_button = ttk.Button(panel, text="停止单杆", style="Stop.TButton", command=app.stop)
         self.stop_button.grid(row=5, column=1, pady=(12, 0), sticky="w")
+        self.clear_button = ttk.Button(panel, text="清故障", command=self.clear_faults)
+        self.clear_button.grid(row=5, column=2, pady=(12, 0), sticky="w")
         ttk.Label(panel, textvariable=self.results, style="Text.TLabel", wraplength=820).grid(
             row=6, column=0, columnspan=6, sticky="w", pady=(12, 0))
 
@@ -152,6 +155,16 @@ class SingleRodPanel(ttk.Frame):
                            started=datetime.now().isoformat(timespec="seconds"))
         self.app.notice.set("")
 
+    def clear_faults(self):
+        link = self.app.link
+        if link is None or self.app.closing or not self.serial:
+            return
+        firmware_repo = self.settings.get("firmware_repo")
+        if link.clear_single(self.serial, lambda serial: clear_board(serial, firmware_repo)):
+            self.app.notice.set("")
+        else:
+            self.app.notice.set("请先确认所选板卡已连接、待机且 PWM 关闭")
+
     def paint(self, sample):
         registered = {row["serial"].upper(): row["slot"] for row in self.settings.get("boards", ()) if row["serial"]}
         serials = list(dict.fromkeys((*registered, *sample.get("unregistered", ()), self.serial)))
@@ -181,9 +194,11 @@ class SingleRodPanel(ttk.Frame):
         status = "就绪" if sample.get("single_ready") else ("等待板端就绪" if row.get("connected") else "")
         if is_run and (state in ACTIVE or not sample.get("stop_confirmed", True)):
             status = STATES.get(state, state) if state in ACTIVE else "停止未确认"
+        clear_notice = sample.get("clear_notice", "") if row else ""
+        diagnostics = " · ".join(part for part in (clear_notice, reason, row.get("fault")) if part)
         self.results.set(f"{status}  目标 {text_number(row.get('target_rad'))} rad  ·  "
                          f"累计 {text_number(row.get('travelled_rad'))} rad  ·  轴状态 {axis if axis is not None else '—'}"
-                         f"  ·  PWM {pwm}  ·  {reason or row.get('fault') or '—'}")
+                         f"  ·  PWM {pwm}  ·  {diagnostics or '—'}")
         result = sample.get("single_result")
         if (result and self.record and sample.get("job_id") == self.record["job"]
                 and result["serial"] == self.record["serial"]):
@@ -194,7 +209,10 @@ class SingleRodPanel(ttk.Frame):
         busy = sample.get("busy", False) or self.app.closing
         outcome = self.current_outcome()
         self.start_button.state(["!disabled"] if sample.get("single_ready") and not busy and row else ["disabled"])
-        self.stop_button.state(["!disabled"] if is_run and busy and not self.app.closing else ["disabled"])
+        self.stop_button.state(["!disabled"] if is_run and busy and not sample.get("clearing")
+                               and not self.app.closing else ["disabled"])
+        self.clear_button.state(["!disabled"] if sample.get("single_clear_ready") and not busy and row
+                                 else ["disabled"])
         for widget in (self.picker, self.direction_picker, self.settings_button, *self.entries):
             widget.state(["disabled"] if busy else ["!disabled"])
         self.observer.state(["!disabled"] if outcome and not busy else ["disabled"])

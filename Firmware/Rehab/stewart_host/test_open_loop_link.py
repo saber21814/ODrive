@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 import unittest
@@ -171,6 +172,59 @@ class UsbOpenLoopTest(unittest.TestCase):
                 return snapshot
             time.sleep(0.006)
         self.fail(group.snapshot())
+
+    def test_clear_selected_idle_board_blocks_motion_until_fresh_readback(self):
+        serial = "000000000001"
+        self.devices[0].phase = OpenPhase.FAULT
+        group = self.link(ready=False)
+        self.assertTrue(group.select_single(serial))
+        before = self.until(group, lambda view: view["single_clear_ready"])
+        self.assertFalse(before["single_ready"])
+        self.assertTrue(before["single"]["fault"])
+
+        started, finish = threading.Event(), threading.Event()
+        calls = []
+
+        def clear(selected):
+            calls.append(selected)
+            started.set()
+            if not finish.wait(1):
+                raise RuntimeError("Simulated fault clear timed out")
+            self.devices[0].phase = OpenPhase.IDLE
+            return "故障已清除"
+
+        self.assertFalse(group.clear_single("000000000002", clear))
+        self.assertTrue(group.clear_single(serial, clear))
+        self.assertTrue(started.wait(1))
+        self.assertTrue(group.snapshot()["busy"])
+        self.assertFalse(group.select_single("000000000002"))
+        self.assertFalse(group.clear_single(serial, clear))
+        self.assertFalse(group.run(DEFAULT_ROWS, 3000))
+        self.assertIsNone(group.run_single(serial, DEFAULT_ROWS[0], 3000))
+        finish.set()
+        after = self.until(group, lambda view: view["single_ready"] and not view["busy"])
+        self.assertEqual(after["clear_notice"], "故障已清除")
+        self.assertEqual(calls, [serial])
+        self.assertFalse(after["single"]["fault"])
+        self.assertIsNone(after["single_result"])
+        self.assertFalse(any(event[3] in (OpenCommand.PREPARE, OpenCommand.START_AT, OpenCommand.HEARTBEAT)
+                             for event in self.events))
+
+    def test_clear_callback_error_reports_fault_and_does_not_enable_start(self):
+        serial = "000000000001"
+        self.devices[0].phase = OpenPhase.FAULT
+        group = self.link(ready=False)
+        self.assertTrue(group.select_single(serial))
+        self.until(group, lambda view: view["single_clear_ready"])
+
+        def reject(_serial):
+            raise RuntimeError("母线仍欠压")
+
+        self.assertTrue(group.clear_single(serial, reject))
+        after = self.until(group, lambda view: not view["busy"])
+        self.assertIn("母线仍欠压", after["clear_notice"])
+        self.assertIn("板端故障", after["clear_notice"])
+        self.assertFalse(after["single_ready"])
 
     def test_windows_style_port_settings_are_fixed_and_empty_reads_retry(self):
         class FixedSerialPort(SerialPort):
