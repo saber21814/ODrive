@@ -542,10 +542,11 @@ static std::array<uint8_t,28> open_payload(uint32_t epoch,float distance=-25,flo
     return payload;
 }
 
-static uint32_t open_word(rw::Command cmd,uint32_t epoch,uint32_t due=0) {
+static uint32_t open_word(rw::Command cmd,uint32_t epoch,uint32_t due=0,
+                          unsigned port=0,uint32_t lease=0) {
     uint8_t data[8]{};
     rw::put32(data,epoch);rw::put32(data+4,due);
-    return result_code(request(cmd,0,0,data,cmd==rw::Command::OpenStartAt?8:4));
+    return result_code(request(cmd,port,lease,data,cmd==rw::Command::OpenStartAt?8:4));
 }
 
 static void open_prepare(uint32_t epoch,float distance=-25,float velocity=-20,uint32_t duration=3000) {
@@ -566,7 +567,7 @@ static void usb_open_run_and_stop() {
     auto& a=axes[0];
     a.config_.general_lockin.current=.7f;a.config_.watchdog_timeout=2.5f;
     const uint32_t epoch=717;
-    CHECK(result_code(request(rw::Command::OpenStatus,2,tcp))==uint32_t(Result::Unsupported));
+    CHECK(result_code(request(rw::Command::OpenStatus,2,tcp))==0);
     auto status=request(rw::Command::OpenStatus);
     CHECK(status.length==48 && rw::u32(status.payload+4)==1 && rw::u32(status.payload+28)==6);
     const auto bad=open_payload(epoch,-25,20);
@@ -608,6 +609,89 @@ static void usb_open_run_and_stop() {
     CHECK(open_word(rw::Command::OpenStop,epoch+2)==0);
     CHECK(!motors[0].is_armed_ && rp::usb_open.phase==rp::UsbOpenPhase::Stopped && rp::usb_open.travelled==-6);
     idle_native();rp::usb_open_update();CHECK(!rp::usb_open_owned());
+}
+
+static void tcp_open_ownership() {
+    const auto tcp=boot_bench();
+    constexpr unsigned port=2;
+    constexpr uint32_t epoch=718;
+    const auto data=open_payload(epoch);
+    rp::active_network_slot=0;
+    CHECK(result_code(request(rw::Command::OpenPrepare,port,tcp,data.data(),data.size()))==
+          uint32_t(Result::Inhibited));
+    rp::active_network_slot=6;
+    CHECK(result_code(request(rw::Command::OpenPrepare,port,tcp,data.data(),data.size()))==0);
+    CHECK(rp::usb_open_owned() && rp::usb_open.port==port &&
+          rp::usb_open.phase==rp::UsbOpenPhase::Prepared && !rehab::native_input_allowed());
+
+    CHECK(result_code(request(rw::Command::OpenPrepare,0,0,data.data(),data.size()))==
+          uint32_t(Result::Busy));
+    const auto tcp_start=bench_payload();
+    CHECK(result_code(request(rw::Command::BenchStart,port,tcp,tcp_start.data(),tcp_start.size()))==
+          uint32_t(Result::Busy));
+    CHECK(open_word(rw::Command::OpenStartAt,epoch+1,mock_now_ms+100,port,tcp)==uint32_t(Result::NotOwner));
+    CHECK(open_word(rw::Command::OpenStartAt,epoch,mock_now_ms+100,port,session)==uint32_t(Result::BadSequence));
+    CHECK(open_word(rw::Command::OpenStartAt,epoch,mock_now_ms+100)==uint32_t(Result::NotOwner));
+    ++mock_rng.DR;submit(port,rw::Command::Hello);
+    auto out=replies(port);
+    CHECK(out.size()==1 && result_code(out[0])==uint32_t(Result::Busy));
+
+    const auto due=mock_now_ms+100;
+    CHECK(open_word(rw::Command::OpenStartAt,epoch,due,port,tcp)==0);
+    CHECK(rp::usb_open.phase==rp::UsbOpenPhase::Scheduled);
+    CHECK(open_word(rw::Command::OpenHeartbeat,epoch)==uint32_t(Result::NotOwner));
+    CHECK(open_word(rw::Command::OpenHeartbeat,epoch,0,port,tcp)==0);
+    mock_now_ms=due-1;rp::usb_open_update();
+    CHECK(axes[0].requested_state_==Axis::AXIS_STATE_UNDEFINED && !motors[0].is_armed_);
+    mock_now_ms=due;rp::usb_open_update();arm_bench();
+    CHECK(rp::usb_open.phase==rp::UsbOpenPhase::Active);
+    CHECK(open_word(rw::Command::OpenStop,epoch)==uint32_t(Result::NotOwner));
+    CHECK(motors[0].is_armed_);
+    const auto status=request(rw::Command::OpenStatus);
+    CHECK(result_code(status)==0 && rw::u32(status.payload+12)==epoch && rw::u32(status.payload+28)==1);
+
+    rp::disconnected(0);rp::service_transports();
+    CHECK(motors[0].is_armed_);
+    CHECK(open_word(rw::Command::OpenStop,epoch,0,port,tcp)==0);
+    CHECK(!motors[0].is_armed_ && rp::usb_open.outcome==rp::BenchEnd::Stopped);
+    idle_native();rp::usb_open_update();
+    CHECK(!rp::usb_open_owned() && rehab::native_input_allowed());
+}
+
+static void tcp_open_disconnect() {
+    constexpr unsigned port=2;
+    constexpr uint32_t epoch=719;
+    const auto data=open_payload(epoch);
+    for (const bool disconnect : {true,false}) {
+        const auto tcp=boot_bench();rp::active_network_slot=1;
+        CHECK(result_code(request(rw::Command::OpenPrepare,port,tcp,data.data(),data.size()))==0);
+        const auto due=mock_now_ms+100;
+        CHECK(open_word(rw::Command::OpenStartAt,epoch,due,port,tcp)==0);
+        CHECK(open_word(rw::Command::OpenHeartbeat,epoch,0,port,tcp)==0);
+        mock_now_ms=due;rp::usb_open_update();arm_bench();
+        if(disconnect) {
+            rp::disconnected(port);
+            CHECK(!motors[0].is_armed_ && rp::usb_open.outcome==rp::BenchEnd::Disconnect);
+            rp::service_transports();
+            mock_rng.DR=tcp;submit(port,rw::Command::Hello);
+            const auto stale=replies(port);
+            CHECK(stale.size()==1 && result_code(stale[0])==uint32_t(Result::Inhibited));
+        } else {
+            mock_now_ms=rp::usb_open.heartbeat_ms+199;
+            rp::fast_guard();CHECK(motors[0].is_armed_);
+            ++mock_now_ms;rp::fast_guard();
+            CHECK(!motors[0].is_armed_ && rp::usb_open.outcome==rp::BenchEnd::Heartbeat);
+        }
+        idle_native();rp::usb_open_update();
+        CHECK(!rp::usb_open_owned() && (rp::latched&rehab::FaultHeartbeat));
+        if(disconnect) {
+            const auto fresh=tcp_hello();
+            CHECK(fresh!=tcp);
+            CHECK(open_word(rw::Command::OpenHeartbeat,epoch,0,port,fresh)==uint32_t(Result::NotOwner));
+            CHECK(result_code(request(rw::Command::BenchClearFaults,port,fresh))==0 && !rp::latched);
+            CHECK(!rp::usb_open_owned() && axes[0].requested_state_==Axis::AXIS_STATE_UNDEFINED);
+        }
+    }
 }
 
 static void usb_open_expiries() {
@@ -668,6 +752,6 @@ int main(){try{
     bench_start_finish_and_stop();bench_expiry_and_races();
     stewart_position_group(2);stewart_position_group(0);
     stewart_host_loss(0,true);stewart_host_loss(0,false);stewart_host_loss(2,false);
-    usb_open_run_and_stop();usb_open_expiries();
+    usb_open_run_and_stop();usb_open_expiries();tcp_open_ownership();tcp_open_disconnect();
     std::printf("PASS: %u V1.3 training/native integration checks\n",checks);
 }catch(const TestFailure&){return 1;}return 0;}

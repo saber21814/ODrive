@@ -1,4 +1,4 @@
-"""Supervise a finite electrical-angle move on one or six V1.3 USB drives."""
+"""Supervise a finite electrical-angle move on one or six V1.3 drives."""
 
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from contextlib import ExitStack
@@ -11,7 +11,7 @@ import threading
 import time
 
 from platform_link import Board, clock_ms, read_boards
-from rh_transport import Command, CommandRejected, ProtocolError, RhSession
+from rh_transport import Command, CommandRejected, EthernetClient, ProtocolError, RhSession, board_address
 from usb_link import DIAGNOSTICS, SCAN_PERIOD, UsbClient, UsbDirectory, usb_drivers
 
 
@@ -44,29 +44,68 @@ EPOCH = struct.Struct("<I")
 IDLE = 1
 COMPLETE = 1
 HEARTBEAT_PERIOD = 0.050
+# TCP on the CH394 measured up to 25 ms per request. Leave space for
+# one heartbeat and one status query in the same 200 ms watchdog window.
+TCP_HEARTBEAT_PERIOD = 0.080
 START_LEAD = 0.150
 START_RESERVE = 0.070
 FIRST_HEARTBEAT_RESERVE = 0.035
 MAX_RTT = 0.030
 SYNC_MAX_AGE = 0.250
 MAX_MOVE_MS = 1_350_000
-USB_BACKGROUND_TIMEOUT = 0.080
+BACKGROUND_TIMEOUT = 0.080
 IO_ERRORS = (OSError, ProtocolError, CommandRejected)
 QUIESCENT_PHASES = (OpenPhase.IDLE, OpenPhase.COMPLETE, OpenPhase.STOPPED, OpenPhase.FAULT)
 
 
-class OpenLoopClient(UsbClient):
+class OpenStatusClient:
     clock = staticmethod(now_s)
 
-    def __init__(self, board, directory):
-        super().__init__(board, directory)
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
         self.supports_open_loop = None
-        self.needs_flush = False
+        self.next_diagnostics = 0.0
 
     def close(self):
-        super().close()
+        # Clear the negotiated open-loop capability across connection changes.
         self.supports_open_loop = None
+        self.next_diagnostics = 0.0
+        super().close()
+
+    def open_status(self, deadline):
+        if self.supports_open_loop is not False:
+            try:
+                result = self.request(OpenCommand.STATUS, STATUS, deadline=deadline)
+            except CommandRejected as exc:
+                if self.supports_open_loop or exc.result not in (4, 6):
+                    raise
+                self.supports_open_loop = False
+            else:
+                self.supports_open_loop = True
+                return result, None
+        if now_s() >= self.next_diagnostics:
+            words = self.request(Command.DIAGNOSTICS, DIAGNOSTICS, deadline=deadline)
+            self.legacy_diagnostics = bool(words[29]), words[2]
+            self.next_diagnostics = now_s() + SCAN_PERIOD
+        return None, self.legacy_diagnostics
+
+
+class OpenLoopClient(OpenStatusClient, UsbClient):
+    def __init__(self, board, directory):
+        super().__init__(board, directory)
         self.needs_flush = False
+
+    @property
+    def connected(self):
+        return self.stream is not None
+
+    @property
+    def endpoint(self):
+        return self.stream.port if self.connected else ""
+
+    def close(self):
+        self.needs_flush = False
+        super().close()
 
     def request(self, command, response=None, payload=b"", *, deadline=None):
         status_query = command == OpenCommand.STATUS and not payload
@@ -84,35 +123,43 @@ class OpenLoopClient(UsbClient):
             self.needs_flush = True
             raise
 
-    def open_status(self, deadline):
-        if self.supports_open_loop is not False:
-            try:
-                result = self.request(OpenCommand.STATUS, STATUS, deadline=deadline)
-            except CommandRejected as exc:
-                if self.supports_open_loop or exc.result not in (4, 6):
-                    raise
-                self.supports_open_loop = False
-            else:
-                self.supports_open_loop = True
-                return result, None
-        if now_s() >= self.next_diagnostics:
-            words = self.request(Command.DIAGNOSTICS, DIAGNOSTICS, deadline=deadline)
-            armed, faults = bool(words[29]), words[2]
-            self.legacy_diagnostics = (armed, faults)
-            self.next_diagnostics = now_s() + SCAN_PERIOD
-        return None, self.legacy_diagnostics
+
+class EthernetOpenLoopClient(OpenStatusClient, EthernetClient):
+    @property
+    def connected(self):
+        return self.sock is not None
+
+    @property
+    def endpoint(self):
+        return f"{self.address[0]}:{self.address[1]}"
+
+    @property
+    def detail(self):
+        return f"网口 · {self.endpoint}"
+
+    def request(self, command, response=None, payload=b"", *, deadline=None):
+        if not self.connected:
+            raise ConnectionError("网口已断开")
+        try:
+            return super().request(command, response, payload, deadline=deadline)
+        except (OSError, ProtocolError):
+            # A partial or unverified TCP frame cannot be resumed safely.
+            # Closing also lets the board retire this transport's motion lease.
+            self.close()
+            raise
 
 
 class OpenChannel:
-    def __init__(self, board, directory):
+    def __init__(self, board, client):
         self.board = board
-        self.client = OpenLoopClient(board, directory)
+        self.client = client
         self.updated = self.synced = self.retry_at = 0.0
         self.offset_ms = None
         self.view = self._unavailable("未连接" if board.serial else "待登记")
 
     def _unavailable(self, fault):
-        return dict(slot=self.board.slot, serial=self.board.serial, connected=False, transport_detail="", port="",
+        return dict(slot=self.board.slot, serial=self.board.serial, connected=False, transport_detail="",
+                    port=self.client.endpoint if self.client.transport == "网口" else "",
                     eligible=False, armed=None, quiescent=False, axis_state=None, fault=fault, phase=0,
                     epoch=0, started_tick=None, target_rad=None, travelled_rad=None, outcome=0)
 
@@ -120,16 +167,16 @@ class OpenChannel:
         if not self.board.serial or (reconnect and now_s() < self.retry_at):
             return
         try:
-            if self.client.stream is None:
+            if not self.client.connected:
                 if not reconnect:
-                    raise ConnectionError("USB 已断开")
+                    raise ConnectionError(f"{self.client.transport}已断开")
                 self.client.connect()
             before = now_s()
             status, legacy = self.client.open_status(deadline)
             after = now_s()
             if status is None:
                 armed, faults = legacy
-                fault = "需更新 USB 开环固件"
+                fault = f"需更新支持{self.client.transport}开环的固件"
                 if faults:
                     fault += f" · 0x{faults:08X}"
                 row = self._unavailable(fault)
@@ -146,7 +193,7 @@ class OpenChannel:
                 row.update(phase=phase, epoch=epoch, started_tick=started, axis_state=state, outcome=outcome,
                            armed=bool(flags & 1), eligible=bool(flags & 2), quiescent=bool(flags & 4),
                            target_rad=target, travelled_rad=travelled)
-            row.update(connected=True, transport_detail=self.client.detail, port=self.client.stream.port)
+            row.update(connected=True, transport_detail=self.client.detail, port=self.client.endpoint)
             self.updated, self.view = after, row
         except IO_ERRORS as exc:
             self.offset_ms = None
@@ -157,8 +204,8 @@ class OpenChannel:
             self.client.close()
 
     def call(self, command, payload, deadline):
-        if self.client.stream is None:
-            raise ConnectionError("USB 已断开")
+        if not self.client.connected:
+            raise ConnectionError(f"{self.client.transport}已断开")
         self.client.request(command, payload=payload, deadline=deadline)
 
     def is_still(self, after):
@@ -176,10 +223,15 @@ class GroupFault(RuntimeError):
 
 
 class OpenLoopLink:
-    def __init__(self, boards_path, *, drivers=usb_drivers):
+    def __init__(self, boards_path, *, drivers=usb_drivers, ethernet=False, address_for=board_address):
         self.boards = read_boards(boards_path)
-        self.directory = UsbDirectory(drivers)
-        self.channels = [OpenChannel(board, self.directory) for board in self.boards]
+        self.ethernet = ethernet
+        self.directory = None if ethernet else UsbDirectory(drivers)
+        self.channels = [
+            OpenChannel(board, EthernetOpenLoopClient(board, address_for(board.slot))
+                        if ethernet else OpenLoopClient(board, self.directory))
+            for board in self.boards
+        ]
         self.registered = {board.serial for board in self.boards if board.serial}
         self.thread = None
         self.lock = threading.Lock()
@@ -205,13 +257,15 @@ class OpenLoopLink:
 
     def start(self):
         if self.thread is None:
-            self.directory.thread.start()
-            self.thread = threading.Thread(target=self._loop, name="stewart-usb-open", daemon=True)
+            if self.directory is not None:
+                self.directory.thread.start()
+            self.thread = threading.Thread(target=self._loop, name="stewart-open", daemon=True)
             self.thread.start()
 
     def close(self):
         self.shutdown.set()
-        self.directory.shutdown.set()
+        if self.directory is not None:
+            self.directory.shutdown.set()
         self.stop()
 
     def stop(self):
@@ -249,6 +303,8 @@ class OpenLoopLink:
         serial = serial.upper()
         if serial and not re.fullmatch("[0-9A-F]{12}", serial):
             raise ValueError("序列号应为 12 位十六进制字符串")
+        if self.ethernet and serial and serial not in self.registered:
+            return False
         with self.lock:
             if serial == self.wanted_single:
                 return True
@@ -260,7 +316,9 @@ class OpenLoopLink:
         self.wake.set()
         return True
 
-    def clear_single(self, serial, action):
+    def clear_single(self, serial, action=None):
+        if not self.ethernet and action is None:
+            return False
         serial = serial.upper()
         with self.lock:
             if (not self.view["single_clear_ready"] or self.wanted_single != serial
@@ -308,10 +366,14 @@ class OpenLoopLink:
             for key in ("single", "single_result"):
                 if snapshot[key] is not None:
                     snapshot[key] = dict(snapshot[key])
-        serials, error = self.directory.snapshot()
-        snapshot["unregistered"] = tuple(sorted(serials - self.registered))
-        if error and snapshot["state"] in ("offline", "idle"):
-            snapshot["reason"] = error
+        snapshot["transport"] = "网口" if self.ethernet else "USB"
+        if self.directory is not None:
+            serials, error = self.directory.snapshot()
+            snapshot["unregistered"] = tuple(sorted(serials - self.registered))
+            if error and snapshot["state"] in ("offline", "idle"):
+                snapshot["reason"] = error
+        else:
+            snapshot["unregistered"] = ()
         return snapshot
 
     @staticmethod
@@ -364,7 +426,8 @@ class OpenLoopLink:
         for future in pending:
             future.cancel()
         if pending and not problems:
-            problems.append((min(futures[future].board.slot for future in pending), "USB 应答超时"))
+            channel = min((futures[future] for future in pending), key=lambda item: item.board.slot)
+            problems.append((channel.board.slot, f"{channel.client.transport}应答超时"))
         return sorted(problems)
 
     def _broadcast(self, command, values, deadline, *, early=True):
@@ -404,7 +467,12 @@ class OpenLoopLink:
             return "清故障未执行 · 未确认所选板卡处于待机且 PWM 关闭"
         detail = ""
         try:
-            detail = action(serial)
+            if self.ethernet:
+                deadline = now_s() + BACKGROUND_TIMEOUT
+                self.workers[channel].submit(channel.call, Command.BENCH_CLEAR_FAULTS, b"", deadline).result()
+                detail = "清故障已回执"
+            else:
+                detail = action(serial)
         except (OSError, RuntimeError, ValueError) as error:
             detail = f"清故障未确认 · {error}"
         since = now_s()
@@ -458,7 +526,7 @@ class OpenLoopLink:
             if previous is not None and not previous.done():
                 continue
             self.other_polls[other] = self.workers[other].submit(
-                other.poll, True, now + USB_BACKGROUND_TIMEOUT)
+                other.poll, True, now + BACKGROUND_TIMEOUT)
 
     def _monitor(self, epoch, group, due, duration_ms):
         next_beat = now_s()
@@ -467,11 +535,12 @@ class OpenLoopLink:
         channels = tuple(ch for ch, _ in group)
         next_read_only = 0.0
         first_heartbeat = True
+        period = TCP_HEARTBEAT_PERIOD if self.ethernet else HEARTBEAT_PERIOD
         while not self.cancel.is_set():
             now = now_s()
             if now >= until:
                 raise GroupFault("运行超时")
-            deadline = next_beat + HEARTBEAT_PERIOD
+            deadline = next_beat + period
             beat_deadline = min(deadline, due - FIRST_HEARTBEAT_RESERVE) if first_heartbeat else deadline
             if first_heartbeat and now >= beat_deadline:
                 raise GroupFault("已超过首个组心跳发送窗口")
@@ -513,7 +582,8 @@ class OpenLoopLink:
         if serial:
             self.single = next((ch for ch in self.channels if ch.board.serial == serial), None)
             if self.single is None:
-                self.single = OpenChannel(Board(0, serial), self.directory)
+                board = Board(0, serial)
+                self.single = OpenChannel(board, OpenLoopClient(board, self.directory))
                 self.workers[self.single] = executor
 
     def _loop(self):

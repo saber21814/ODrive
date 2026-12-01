@@ -1,4 +1,4 @@
-// USB-only finite open-loop group jobs. The safety task schedules native
+// Finite USB and TCP open-loop group jobs. The safety task schedules native
 // LOCKIN_SPIN. The fast guard can disarm it independently of USB service.
 constexpr uint32_t usb_open_prepare_ms=2000, usb_open_watchdog_ms=200;
 constexpr uint32_t usb_open_min_lead_ms=30, usb_open_max_lead_ms=250;
@@ -168,7 +168,7 @@ Result usb_open_status(const wire::Frame& request,wire::Writer& reply) {
     return Result::Ok;
 }
 
-Result usb_open_prepare(const wire::Frame& request) {
+Result usb_open_prepare(unsigned port,const wire::Frame& request) {
     if(request.length!=28)return Result::InvalidConfig;
     const auto* p=request.payload;
     const uint32_t epoch=wire::u32(p),duration=wire::u32(p+24);
@@ -182,14 +182,15 @@ Result usb_open_prepare(const wire::Frame& request) {
            !std::isfinite(config.ramp_time) || config.ramp_time<0)return Result::InvalidConfig;
     } else if(!bench_parameters_valid(config,duration))return Result::InvalidConfig;
     CRITICAL_SECTION() {
-        if(!bench_dispatch_current(platform_usb_port))return Result::Stale;
+        if(!bench_dispatch_current(port))return Result::Stale;
         if(usb_open_owned() || bench_owned() || stewart_owned() || owner_session ||
            native_writers || !quiescent_axis())return Result::Busy;
-        if(!usb_open_eligible())return Result::Inhibited;
+        if((port==bench_port && (active_network_slot<1 || active_network_slot>6)) ||
+           !usb_open_eligible())return Result::Inhibited;
         if(config.current>motors[0].config_.current_lim)return Result::InvalidConfig;
         usb_open={};
         usb_open.phase=UsbOpenPhase::Prepared;
-        usb_open.epoch=epoch;usb_open.session=request.session;usb_open.config=config;
+        usb_open.epoch=epoch;usb_open.session=request.session;usb_open.port=port;usb_open.config=config;
         usb_open.duration_ms=duration;usb_open.prepared_ms=HAL_GetTick();
         __atomic_store_n(&usb_open_session,request.session,__ATOMIC_RELEASE);
         return Result::Ok;
@@ -197,14 +198,14 @@ Result usb_open_prepare(const wire::Frame& request) {
     return Result::Inhibited;
 }
 
-Result usb_open_command(const wire::Frame& request,wire::Writer& reply) {
+Result usb_open_command(unsigned port,const wire::Frame& request,wire::Writer& reply) {
     const auto command=static_cast<wire::Command>(request.command);
     if(command==wire::Command::OpenStatus)return usb_open_status(request,reply);
-    if(command==wire::Command::OpenPrepare)return usb_open_prepare(request);
+    if(command==wire::Command::OpenPrepare)return usb_open_prepare(port,request);
     if(request.length!=(command==wire::Command::OpenStartAt?8u:4u))return Result::InvalidConfig;
     CRITICAL_SECTION() {
-        if(!bench_dispatch_current(platform_usb_port))return Result::Stale;
-        if(!usb_open.epoch || usb_open.session!=request.session ||
+        if(!bench_dispatch_current(port))return Result::Stale;
+        if(!usb_open.epoch || usb_open.port!=port || usb_open.session!=request.session ||
            usb_open.epoch!=wire::u32(request.payload))return Result::NotOwner;
         const uint32_t now=HAL_GetTick();
         usb_open_check_expiry_locked(now);

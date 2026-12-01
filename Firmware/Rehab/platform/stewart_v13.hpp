@@ -260,7 +260,7 @@ Result stewart_status(const wire::Frame& request,wire::Writer& reply) {
 
 Result motion_command(void* context,unsigned port,const wire::Frame& request,wire::Writer& reply) {
     if(wire::is_open_command(request.command))
-        return port==platform_usb_port?usb_open_command(request,reply):Result::Unsupported;
+        return platform_transport(port)?usb_open_command(port,request,reply):Result::Unsupported;
     if(!wire::is_platform_command(request.command))return bench_command(context,port,request,reply);
     if(!platform_transport(port))return Result::Unsupported;
     const auto cmd=static_cast<wire::Command>(request.command);
@@ -300,7 +300,7 @@ Result motion_command(void* context,unsigned port,const wire::Frame& request,wir
 bool motion_session_active(void* context,unsigned port,uint32_t session) {
     if(bench_session_active(context,port,session))return true;
     CRITICAL_SECTION() {
-        if(port==platform_usb_port && session && __atomic_load_n(&usb_open_session,__ATOMIC_ACQUIRE)==session)
+        if(usb_open.port==port && session && __atomic_load_n(&usb_open_session,__ATOMIC_ACQUIRE)==session)
             return true;
         return session && stewart.port==port &&
             __atomic_load_n(&stewart_session,__ATOMIC_ACQUIRE)==session;

@@ -1,4 +1,4 @@
-"""Single-actuator setup, finite jogs and test records for the USB platform app."""
+"""Single-actuator setup, finite jogs and test records for the platform app."""
 
 import csv
 from copy import deepcopy
@@ -69,13 +69,13 @@ class SingleRodPanel(ttk.Frame):
         self.selection = tk.StringVar()
         self.direction = tk.StringVar(value="正向")
         self.values = [tk.StringVar(value=initial) for _, initial in FIELDS]
-        self.connection = tk.StringVar(value="等待 USB 板卡")
+        self.connection = tk.StringVar(value="等待板卡连接")
         self.results = tk.StringVar()
         self.reference = tk.StringVar()
         self.observed = tk.StringVar(value=OBSERVED[0])
         panel = ttk.Frame(self, style="Panel.TFrame", padding=16)
         panel.pack(fill="x")
-        ttk.Label(panel, text="USB 板卡", style="Text.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(panel, text="板卡", style="Text.TLabel").grid(row=0, column=0, sticky="w")
         self.picker = ttk.Combobox(panel, width=33, textvariable=self.selection, state="readonly")
         self.picker.grid(row=0, column=1, columnspan=3, sticky="w")
         self.picker.bind("<<ComboboxSelected>>", self.select)
@@ -159,8 +159,11 @@ class SingleRodPanel(ttk.Frame):
         link = self.app.link
         if link is None or self.app.closing or not self.serial:
             return
-        firmware_repo = self.settings.get("firmware_repo")
-        if link.clear_single(self.serial, lambda serial: clear_board(serial, firmware_repo)):
+        action = None
+        if self.app.open_transport == "USB":
+            firmware_repo = self.settings.get("firmware_repo")
+            action = lambda serial: clear_board(serial, firmware_repo)
+        if link.clear_single(self.serial, action):
             self.app.notice.set("")
         else:
             self.app.notice.set("请先确认所选板卡已连接、待机且 PWM 关闭")
@@ -176,8 +179,12 @@ class SingleRodPanel(ttk.Frame):
         row = sample.get("single") or {}
         if row.get("serial") != self.serial:
             row = {}
-        detail = row.get("transport_detail") or ("未连接" if self.serial else "选择要调试的 USB 板卡")
-        self.connection.set(f"Connected to device {self.serial} via USB · {detail}" if row.get("connected") else detail)
+        detail = row.get("transport_detail") or ("未连接" if self.serial else "选择要调试的板卡")
+        transport = self.app.open_transport
+        if not row.get("connected") and row.get("port"):
+            detail += " · " + row["port"]
+        self.connection.set(f"Connected to device {self.serial} via {transport} · {detail}"
+                            if row.get("connected") else detail)
         references = self.settings.get("rl_reference_by_serial")
         reference = references.get(self.serial) if isinstance(references, dict) else None
         keys = ("resistance_ohm", "inductance_mh", "source_serial", "status")

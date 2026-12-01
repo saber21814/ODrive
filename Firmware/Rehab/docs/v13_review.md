@@ -447,3 +447,15 @@ against motion jobs, and USB readback after native Fibre fault clearing. The
 single-rod host can explicitly clear a recovered board without firmware changes.
 Bench readback on `2065378F4247` at 23.803 V confirmed cleared faults, IDLE,
 PWM off, and a ready indication. No motion request was issued by this check.
+
+### 2026-12-01 Ethernet synchronous open-loop and single-rod mode
+
+The V1.3 full image accepts the existing finite open-loop protocol on the
+configured TCP transport. Review checked port/session/epoch admission, stale
+generation rejection, owner-only disconnect, watchdog expiry, and USB behavior.
+The host verifies the slot and serial and uses the existing guarded TCP fault
+clear. TCP heartbeats are sent every 80 ms to budget for two round trips; the
+board watchdog remains 200 ms. Stage 6 and 2 runtime tests and Windows host
+loopback tests passed. A read-only check of the existing firmware on slot 2
+confirmed the TCP identity and ten bench replies. The new firmware and physical
+actuation have not been verified on that board in this check.

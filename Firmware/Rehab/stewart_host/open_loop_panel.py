@@ -11,6 +11,7 @@ import tkinter as tk
 from tkinter import filedialog, ttk
 
 from platform_link import read_boards
+from rh_transport import board_address
 
 
 PRESETS = {"Z 升降": 2, "横滚": 3, "俯仰": 4, "X 平移": 0, "Y 平移": 1, "偏航": 5}
@@ -118,7 +119,7 @@ class OpenLoopPanel(ttk.Frame):
         panel.pack(fill="x", pady=(14, 0))
         cols = ("slot", "serial", "link", "preview", "target", "actual", "axis", "pwm", "fault")
         self.table = ttk.Treeview(panel, columns=cols, show="headings", height=6)
-        for key, label, width in zip(cols, ("杆号", "板卡序列号", "USB", "预览 rad", "目标 rad", "累计 rad",
+        for key, label, width in zip(cols, ("杆号", "板卡序列号", "连接", "预览 rad", "目标 rad", "累计 rad",
                                              "轴状态", "PWM", "诊断"), (52, 138, 125, 94, 94, 94, 76, 70, 190)):
             self.table.heading(key, text=label, anchor="w")
             self.table.column(key, width=width, minwidth=48, anchor="w")
@@ -175,8 +176,9 @@ class OpenLoopPanel(ttk.Frame):
         rows = {row["slot"]: row for row in sample.get("boards", ())}
         registered = sum(bool(row.get("serial")) for row in rows.values())
         connected = sum(bool(row.get("connected")) for row in rows.values())
-        self.app.summary.set(f"USB 自动连接 · 开环 · 已登记 {registered}/6 · 已连接 {connected}/6")
-        details = (("单杆试验占用 USB 运动" if sample.get("busy") else "") if single_run else sample.get("reason"),
+        transport = self.app.open_transport
+        self.app.summary.set(f"{transport} 自动连接 · 开环 · 已登记 {registered}/6 · 已连接 {connected}/6")
+        details = (("正在进行单杆试验" if sample.get("busy") else "") if single_run else sample.get("reason"),
                    self.preview_error)
         reason = " · ".join(dict.fromkeys(detail for detail in details if detail))
         if sample.get("unregistered"):
@@ -186,6 +188,8 @@ class OpenLoopPanel(ttk.Frame):
             row = rows.get(slot, {})
             configured = self.settings.get("boards", [{}] * 6)[slot - 1].get("serial")
             link = row.get("transport_detail") or ("未连接" if configured else "待登记")
+            if transport == "TCP" and configured:
+                link = row.get("port") or link
             armed = ("使能" if row.get("armed") else "关闭") if row.get("connected") and row.get("axis_state") is not None else "—"
             proposed = self.preview[0][slot - 1][0] if self.preview else None
             self.table.item(str(slot), values=(slot, row.get("serial") or configured or "—", link,
@@ -212,11 +216,17 @@ class OpenLoopPanel(ttk.Frame):
         keys = ("serial", "extend_sign", "current_a", "ramp_s")
         for column, title in enumerate(headers, 1):
             ttk.Label(frame, text=title).grid(row=0, column=column, sticky="w", padx=5)
+        ethernet = self.app.open_transport == "TCP"
+        if ethernet:
+            ttk.Label(frame, text="网口地址").grid(row=0, column=5, sticky="w", padx=5)
         current = self.settings.get("boards", [{"slot": slot, "serial": ""} for slot in range(1, 7)])
         available = self.app.sample.get("unregistered", ())
         fields = []
         for slot, row in enumerate(current, 1):
             ttk.Label(frame, text=f"杆 {slot}").grid(row=slot, column=0)
+            if ethernet:
+                address, port = board_address(slot)
+                ttk.Label(frame, text=f"{address}:{port}").grid(row=slot, column=5, sticky="w", padx=5)
             values = [tk.StringVar(value=str(row.get(key, ""))) for key in keys]
             fields.append(values)
             def clear_actuator_values(*_, fields=values):

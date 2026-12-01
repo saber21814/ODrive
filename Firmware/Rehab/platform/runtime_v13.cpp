@@ -60,6 +60,7 @@ struct UsbOpenRun {
     UsbOpenPhase phase=UsbOpenPhase::Idle;
     BenchEnd outcome=BenchEnd::None;
     uint32_t session=0, epoch=0, prepared_ms=0, execute_ms=0, started_ms=0;
+    unsigned port=3;
     uint32_t dispatched_ms=0, heartbeat_ms=0, duration_ms=0;
     bool heartbeat_seen=false, seen_armed=false, configured=false, saved_watchdog=false;
     float travelled=0, saved_watchdog_timeout=0;
@@ -539,7 +540,7 @@ void disconnected(unsigned port) {
 #endif
     __atomic_fetch_or(&disconnect_bits,1u<<port,__ATOMIC_RELEASE);
 #if REHAB_BENCH_TCP
-    if(port==platform_usb_port && usb_open_owned())
+    if(usb_open_owned() && usb_open.port==port)
         usb_open_finish_locked(BenchEnd::Disconnect,FaultHeartbeat);
     if(port==bench_port && bench.phase==BenchPhase::Active) {
         bench_stop_locked(BenchEnd::Disconnect,FaultHeartbeat);
@@ -590,7 +591,7 @@ void service_transports() {
 #if REHAB_BENCH_TCP
                || (c.port==bench_port && frame.command==uint16_t(wire::Command::BenchStop))
                || (platform_transport(c.port) && frame.command==uint16_t(wire::Command::PlatformStop))
-               || (c.port==platform_usb_port && frame.command==uint16_t(wire::Command::OpenStop))
+               || (platform_transport(c.port) && frame.command==uint16_t(wire::Command::OpenStop))
 #endif
             ) {
                 handle_frame(c.port,frame,response);

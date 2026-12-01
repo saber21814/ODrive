@@ -20,6 +20,7 @@ class Command(IntEnum):
     HELLO = 1
     DIAGNOSTICS = 18
     GET_IDENTITY = 27
+    BENCH_CLEAR_FAULTS = 32
     PLATFORM_STATUS = 33
     PLATFORM_PREPARE = 34
     PLATFORM_ENABLE = 35
@@ -124,13 +125,16 @@ class EthernetClient(RhSession):
             raise
 
     def _send(self, data, deadline):
-        self.sock.settimeout(max(0.0, deadline - time.monotonic()))
+        remaining = deadline - self.clock()
+        if remaining <= 0:
+            raise TimeoutError('网口发送时限已过')
+        self.sock.settimeout(remaining)
         self.sock.sendall(data)
 
     def _recv_exact(self, size, deadline):
         data = bytearray()
         while len(data) < size:
-            remaining = deadline - time.monotonic()
+            remaining = deadline - self.clock()
             if remaining <= 0:
                 raise TimeoutError('网口响应超时')
             self.sock.settimeout(remaining)
