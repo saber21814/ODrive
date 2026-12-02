@@ -1,4 +1,4 @@
-"""USB commissioning dialog for network identity and motor R/L."""
+"""USB commissioning dialog for board configuration."""
 
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -23,7 +23,7 @@ class ProvisionDialog(tk.Toplevel):
         self.waiting = None
         self.board = None
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stewart-provision")
-        self.title("通过 USB 配置网口" if network else "R/L 参数 · USB")
+        self.title("通过 USB 配置板卡")
         self.transient(app.root)
         self.protocol("WM_DELETE_WINDOW", self.close)
 
@@ -33,6 +33,11 @@ class ProvisionDialog(tk.Toplevel):
         self.slot = tk.StringVar()
         self.write_rl = tk.BooleanVar(value=not network)
         self.write_network = tk.BooleanVar(value=network)
+        self.write_undervoltage = tk.BooleanVar(value=False)
+        self.write_overvoltage = tk.BooleanVar(value=False)
+        self.undervoltage = tk.StringVar()
+        self.overvoltage = tk.StringVar()
+        self.bus_status = tk.StringVar(value="等待读取板卡")
         self.current = tk.StringVar(value="等待读取板卡")
         self.source = tk.StringVar()
         self.target_ip = tk.StringVar(value="—")
@@ -41,7 +46,7 @@ class ProvisionDialog(tk.Toplevel):
         self.tcp = tk.StringVar(value="等待 TCP 验证")
         self.note = tk.StringVar(value="逐块接 USB。可仅使用 USB 供电。")
         self._layout()
-        for var in (self.write_rl, self.write_network, self.slot):
+        for var in (self.write_rl, self.write_network, self.write_undervoltage, self.write_overvoltage, self.slot):
             var.trace_add("write", self._change_fields)
         self._change_fields()
         self.grab_set()
@@ -82,21 +87,35 @@ class ProvisionDialog(tk.Toplevel):
         self.slot_picker.grid(row=4, column=1, sticky="w")
         ttk.Label(container, textvariable=self.target_ip).grid(row=4, column=2, columnspan=2, sticky="e")
 
+        bus = ttk.LabelFrame(container, text="母线保护阈值", padding=9)
+        bus.grid(row=5, column=0, columnspan=4, sticky="ew", pady=(14, 0))
+        ttk.Label(bus, textvariable=self.bus_status).grid(row=0, column=0, columnspan=5, sticky="w", pady=(0, 6))
+        self.uv_toggle = ttk.Checkbutton(bus, text="写入欠压 (V)", variable=self.write_undervoltage)
+        self.uv_toggle.grid(row=1, column=0, sticky="w")
+        self.uv_entry = ttk.Entry(bus, width=8, textvariable=self.undervoltage)
+        self.uv_entry.grid(row=1, column=1, padx=(5, 12))
+        self.ov_toggle = ttk.Checkbutton(bus, text="写入过压 (V)", variable=self.write_overvoltage)
+        self.ov_toggle.grid(row=1, column=2, sticky="w")
+        self.ov_entry = ttk.Entry(bus, width=8, textvariable=self.overvoltage)
+        self.ov_entry.grid(row=1, column=3, padx=(5, 12))
+        self.bus_preset = ttk.Button(bus, text="填入 24 V 台架值", command=self._fill_bus_preset)
+        self.bus_preset.grid(row=1, column=4, sticky="w")
+
         states = ttk.LabelFrame(container, text="验证状态", padding=9)
-        states.grid(row=5, column=0, columnspan=4, sticky="ew", pady=(14, 8))
+        states.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(14, 8))
         for label, var in (("NVM", self.storage), ("PHY", self.phy), ("TCP", self.tcp)):
             line = ttk.Frame(states)
             line.pack(fill="x", pady=2)
             ttk.Label(line, width=6, text=label).pack(side="left", anchor="n")
             ttk.Label(line, textvariable=var, wraplength=520, justify="left").pack(side="left", anchor="w")
         ttk.Label(container, textvariable=self.note, wraplength=610, justify="left").grid(
-            row=6, column=0, columnspan=4, sticky="w", pady=(3, 10))
+            row=7, column=0, columnspan=4, sticky="w", pady=(3, 10))
         self.close_button = ttk.Button(container, text="关闭", command=self.close)
-        self.close_button.grid(row=7, column=0, sticky="w")
+        self.close_button.grid(row=8, column=0, sticky="w")
         self.tcp_button = ttk.Button(container, text="验证网口", command=self.test_tcp)
-        self.tcp_button.grid(row=7, column=2, sticky="e")
+        self.tcp_button.grid(row=8, column=2, sticky="e")
         self.save_button = ttk.Button(container, text="写入并保存", style="Start.TButton", command=self.save)
-        self.save_button.grid(row=7, column=3, padx=(8, 0), sticky="e")
+        self.save_button.grid(row=8, column=3, padx=(8, 0), sticky="e")
 
     def start(self):
         self.waiting = None
@@ -119,18 +138,30 @@ class ProvisionDialog(tk.Toplevel):
         have_board = idle and self.board is not None and self.board["serial"] == self.serial.get()
         board_idle = (have_board and self.board["axis_state"] == 1 and not self.board["pwm_enabled"]
                       and not self.board["owner"] and not self.board["pending_state"])
-        options = self.write_rl.get() or self.write_network.get()
+        write_uv = self.write_undervoltage.get()
+        write_ov = self.write_overvoltage.get()
+        options = self.write_rl.get() or self.write_network.get() or write_uv or write_ov
         for widget, enabled in (
                 (self.scan_button, idle), (self.picker, idle), (self.read_button, idle and bool(self.serial.get())),
                 (self.rl_toggle, have_board), (self.net_toggle, have_board),
                 (self.rl_r, have_board and self.write_rl.get()), (self.rl_l, have_board and self.write_rl.get()),
                 (self.slot_picker, have_board and self.write_network.get()),
+                (self.uv_toggle, have_board), (self.ov_toggle, have_board),
+                (self.uv_entry, have_board and write_uv), (self.ov_entry, have_board and write_ov),
+                (self.bus_preset, have_board),
                 (self.save_button, board_idle and options),
                 (self.tcp_button, have_board and self.board["slot"] in range(1, 7)),
                 (self.close_button, self.future is None)):
             widget.state(("!disabled",) if enabled else ("disabled",))
         slot = self.slot.get()
         self.target_ip.set(f"192.168.11.{20 + int(slot)}:39400" if slot in tuple("123456") else "—")
+
+    def _fill_bus_preset(self):
+        self.undervoltage.set("8")
+        self.overvoltage.set("28")
+        self.write_undervoltage.set(True)
+        self.write_overvoltage.set(True)
+        self.note.set("已填入欠压 8 V、过压 28 V。核对勾选项后点「写入并保存」。")
 
     def _run(self, action, complete, waiting, failed=None):
         if not self.ready or self.future is not None:
@@ -160,6 +191,11 @@ class ProvisionDialog(tk.Toplevel):
         self.source.set("")
         self.resistance.set("")
         self.inductance.set("")
+        self.write_undervoltage.set(False)
+        self.write_overvoltage.set(False)
+        self.undervoltage.set("")
+        self.overvoltage.set("")
+        self.bus_status.set("等待读取板卡")
         self.slot.set("")
         self.storage.set("尚未确认 NVM")
         self.phy.set("等待 PHY 状态")
@@ -200,7 +236,7 @@ class ProvisionDialog(tk.Toplevel):
             return read_usb_board(serial, settings.get("firmware_repo"))
 
         def complete(board):
-            self._show_board(board)
+            self._show_board(board, update_threshold_inputs=True)
             profile = historical_profile(settings, serial)
             if profile:
                 self.resistance.set(format(profile["resistance_ohm"], ".9g"))
@@ -216,12 +252,17 @@ class ProvisionDialog(tk.Toplevel):
 
         self._run(action, complete, "正在通过 USB 读取板卡…")
 
-    def _show_board(self, board):
+    def _show_board(self, board, *, update_threshold_inputs=False):
         self.board = board
         state = "IDLE" if board["axis_state"] == 1 else str(board["axis_state"])
         pwm = "开启" if board["pwm_enabled"] else "关闭"
         self.current.set(f"板内当前通道 {board['slot']} · R {board['resistance_ohm']:.9g} Ω / "
-                         f"L {board['inductance_mh']:.9g} mH · {state} · PWM {pwm} · 母线 {board['voltage']:.2f} V")
+                         f"L {board['inductance_mh']:.9g} mH · {state} · PWM {pwm}")
+        uv, ov = board["undervoltage_v"], board["overvoltage_v"]
+        self.bus_status.set(f"板端母线读数 {board['voltage']:.2f} V · 板内欠压 {uv:.9g} V · 板内过压 {ov:.9g} V")
+        if update_threshold_inputs:
+            self.undervoltage.set(format(uv, ".9g"))
+            self.overvoltage.set(format(ov, ".9g"))
         self.storage.set("已加载 NVM" if board["config_loaded"] else "NVM 未加载")
         if not board["slot"]:
             self.phy.set("通道未启用")
@@ -244,6 +285,7 @@ class ProvisionDialog(tk.Toplevel):
             return
         slot = None
         resistance = inductance = None
+        undervoltage = overvoltage = None
         summary = []
         try:
             if self.write_network.get():
@@ -259,6 +301,18 @@ class ProvisionDialog(tk.Toplevel):
                 if not all(math.isfinite(value) and value > 0 for value in (resistance, inductance)):
                     raise ValueError("R、L 必须为有限正数")
                 summary.append(f"R {resistance:g} Ω / L {inductance:g} mH")
+            if self.write_undervoltage.get() or self.write_overvoltage.get():
+                old_uv, old_ov = self.board["undervoltage_v"], self.board["overvoltage_v"]
+                if self.write_undervoltage.get():
+                    undervoltage = float(self.undervoltage.get())
+                    summary.append(f"欠压阈值 {old_uv:.9g} V → {undervoltage:.9g} V")
+                if self.write_overvoltage.get():
+                    overvoltage = float(self.overvoltage.get())
+                    summary.append(f"过压阈值 {old_ov:.9g} V → {overvoltage:.9g} V")
+                uv = old_uv if undervoltage is None else undervoltage
+                ov = old_ov if overvoltage is None else overvoltage
+                if not (math.isfinite(ov) and 0 < uv < ov):
+                    raise ValueError("阈值须满足 0 < 欠压 < 过压，单位 V")
         except (ValueError, KeyError, TypeError) as error:
             self.note.set(f"无法写入 · {error}")
             return
@@ -275,10 +329,11 @@ class ProvisionDialog(tk.Toplevel):
             if discover_usb_boards() != (serial,):
                 raise RuntimeError("USB 板卡已变化，请重新扫描")
             return save_usb_board(serial, settings.get("firmware_repo"), slot=slot,
-                                  resistance_ohm=resistance, inductance_mh=inductance)
+                                  resistance_ohm=resistance, inductance_mh=inductance,
+                                  undervoltage_v=undervoltage, overvoltage_v=overvoltage)
 
         def complete(board):
-            self._show_board(board)
+            self._show_board(board, update_threshold_inputs=True)
             saved = board.get("save_performed", True)
             self.storage.set("已保存 · 重启后读回一致" if saved else "已保存 · 通道已经生效")
             self.note.set("配置已确认。保持 USB 供电，接网线后可验证 TCP。")
@@ -294,7 +349,8 @@ class ProvisionDialog(tk.Toplevel):
         def failed():
             self.board = None
             self.storage.set("保存结果未确认")
-            self.current.set("请重新读取板卡，核对实际通道和 R/L。")
+            self.current.set("请重新读取板卡，核对实际通道、R/L 和母线阈值。")
+            self.bus_status.set("待重新读取母线阈值")
 
         self._run(action, complete, "正在写入，等待 USB 重启和同序列号回读…", failed)
 

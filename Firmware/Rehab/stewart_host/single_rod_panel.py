@@ -101,7 +101,7 @@ class SingleRodPanel(ttk.Frame):
         self.stop_button.grid(row=5, column=1, pady=(12, 0), sticky="w")
         self.clear_button = ttk.Button(panel, text="清故障", command=self.clear_faults)
         self.clear_button.grid(row=5, column=2, pady=(12, 0), sticky="w")
-        self.rl_button = ttk.Button(panel, text="R/L 参数",
+        self.rl_button = ttk.Button(panel, text="板端参数",
                                     command=lambda: app.open_provisioning(serial=self.serial))
         self.rl_button.grid(row=5, column=3, columnspan=2, pady=(12, 0), sticky="w")
         ttk.Label(panel, textvariable=self.results, style="Text.TLabel", wraplength=820).grid(

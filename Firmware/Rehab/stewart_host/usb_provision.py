@@ -27,7 +27,8 @@ UNDEFINED = 0
 BENCH_STATUS_COMMAND = 28
 BENCH_STATUS = struct.Struct("<5Ii6I4f2IQ3I")
 F32 = struct.Struct("<f")
-RL_PAIR = struct.Struct("<2f")
+FLOAT_PAIR = struct.Struct("<2f")
+BUS_FIELDS = ("dc_bus_undervoltage_trip_level", "dc_bus_overvoltage_trip_level")
 
 
 def discover_usb_boards():
@@ -56,13 +57,37 @@ def _f32(value):
     return F32.unpack(F32.pack(value))[0]
 
 
-def _requested_parameters(slot, resistance_ohm, inductance_mh):
+def _requested_threshold(value, label):
+    if value is None:
+        return None
+    message = f"{label}阈值须为有限正数"
+    if isinstance(value, bool):
+        raise ValueError(message)
+    try:
+        threshold = _f32(float(value))
+    except (TypeError, ValueError, OverflowError, struct.error) as error:
+        raise ValueError(message) from error
+    if not math.isfinite(threshold) or threshold <= 0:
+        raise ValueError(message)
+    return threshold
+
+
+def _validate_threshold_pair(low, high):
+    if not (math.isfinite(low) and math.isfinite(high) and 0 < low < high):
+        raise ValueError("母线阈值须满足 0 < 欠压 < 过压，请检查未勾选项的板内值")
+
+
+def _requested_parameters(slot, resistance_ohm, inductance_mh, *, undervoltage_v=None, overvoltage_v=None):
     if slot is not None:
         _validate_slot(slot)
+    low = _requested_threshold(undervoltage_v, "欠压")
+    high = _requested_threshold(overvoltage_v, "过压")
+    if low is not None and high is not None:
+        _validate_threshold_pair(low, high)
     if resistance_ohm is None and inductance_mh is None:
-        if slot is None:
-            raise ValueError("请选择要写入的网口通道或 R/L")
-        return slot, None, None
+        if slot is None and low is None and high is None:
+            raise ValueError("请选择要写入的网口通道、R/L 或母线阈值")
+        return slot, None, None, low, high
     if resistance_ohm is None or inductance_mh is None:
         raise ValueError("R/L 须成对填写")
     if isinstance(resistance_ohm, bool) or isinstance(inductance_mh, bool):
@@ -74,7 +99,7 @@ def _requested_parameters(slot, resistance_ohm, inductance_mh):
         raise ValueError("R/L 须为有限正数") from error
     if not all(math.isfinite(value) and value > 0 for value in (resistance, inductance)):
         raise ValueError("R/L 须为有限正数")
-    return slot, resistance, inductance
+    return slot, resistance, inductance, low, high
 
 
 def _tools_path(repo_path):
@@ -118,8 +143,10 @@ def read_usb_board(serial, repo_path=None):
     return _worker(serial, repo_path, None, USB_READ_TIMEOUT)
 
 
-def save_usb_board(serial, repo_path=None, *, slot=None, resistance_ohm=None, inductance_mh=None):
-    parameters = _requested_parameters(slot, resistance_ohm, inductance_mh)
+def save_usb_board(serial, repo_path=None, *, slot=None, resistance_ohm=None, inductance_mh=None,
+                   undervoltage_v=None, overvoltage_v=None):
+    parameters = _requested_parameters(slot, resistance_ohm, inductance_mh,
+                                       undervoltage_v=undervoltage_v, overvoltage_v=overvoltage_v)
     return _worker(serial, repo_path, parameters, USB_SAVE_TIMEOUT)
 
 
@@ -132,6 +159,7 @@ def _read_connected_board(board, serial):
         raise RuntimeError(f"板卡版本不支持 V1.3 配置 · 0x{rehab.board_revision:04X}")
     axis = board.axis0
     motor = axis.motor
+    low, high = _bus_thresholds(board.config)
     return {
         "serial": reported,
         "slot": int(rehab.network_slot),
@@ -139,6 +167,8 @@ def _read_connected_board(board, serial):
         "resistance_ohm": float(motor.config.phase_resistance),
         "inductance_mh": float(motor.config.phase_inductance) * 1000,
         "voltage": float(board.vbus_voltage),
+        "undervoltage_v": low,
+        "overvoltage_v": high,
         "phy_link": bool(rehab.network_link),
         "pwm_enabled": bool(motor.is_armed),
         "calibrated": bool(motor.is_calibrated),
@@ -158,26 +188,67 @@ def _require_idle(snapshot):
         raise RuntimeError("请先确认板卡待机、PWM 关闭且控制权空闲")
 
 
-def _restore_rl(board, serial, before):
-    _require_idle(_read_connected_board(board, serial))
-    original = before["resistance_ohm"], before["inductance_mh"] / 1000
-    config = board.axis0.motor.config
-    config.phase_inductance = original[1]
-    config.phase_resistance = original[0]
-    return RL_PAIR.pack(config.phase_resistance, config.phase_inductance) == RL_PAIR.pack(*original)
+def _bus_thresholds(config):
+    return tuple(float(getattr(config, field)) for field in BUS_FIELDS)
+
+
+def _write_bus_thresholds(config, target, changes):
+    current = _bus_thresholds(config)
+    # Raise the upper limit first if the new lower limit crosses it.
+    order = (1, 0) if target[0] >= current[1] else (0, 1)
+    for index in order:
+        if changes[index] and F32.pack(current[index]) != F32.pack(target[index]):
+            setattr(config, BUS_FIELDS[index], target[index])
+    if FLOAT_PAIR.pack(*_bus_thresholds(config)) != FLOAT_PAIR.pack(*target):
+        raise RuntimeError("母线阈值写入值与 RAM 回读不一致")
+
+
+def _restore_ram(board, serial, before, *, rl_changed, bus_changes, restore_slot=False):
+    try:
+        _require_idle(_read_connected_board(board, serial))
+    except Exception:
+        return False
+
+    restored = True
+    if restore_slot:
+        try:
+            restored = bool(board.rehab.set_network_slot(before["slot"]))
+        except Exception:
+            restored = False
+    if any(bus_changes):
+        try:
+            _write_bus_thresholds(board.config, (before["undervoltage_v"], before["overvoltage_v"]), bus_changes)
+        except Exception:
+            restored = False
+    if rl_changed:
+        try:
+            original_rl = before["resistance_ohm"], before["inductance_mh"] / 1000
+            config = board.axis0.motor.config
+            config.phase_inductance = original_rl[1]
+            config.phase_resistance = original_rl[0]
+            restored_rl = FLOAT_PAIR.pack(config.phase_resistance, config.phase_inductance)
+            restored = restored_rl == FLOAT_PAIR.pack(*original_rl) and restored
+        except Exception:
+            restored = False
+    return restored
 
 
 def _save_connected_board(board, serial, parameters, reconnect, object_lost, *, clock=time.perf_counter,
                           sleep=time.sleep):
     before = _read_connected_board(board, serial)
     _require_idle(before)
-    slot, resistance, inductance = parameters
-    # The active slot comes from boot. Live R/L values alone do not prove a
-    # prior save, so an explicit R/L operation still saves matching values.
-    if resistance is None and slot == before["slot"] and before["config_loaded"]:
+    slot, resistance, inductance, low, high = parameters
+    bus_requested = low is not None or high is not None
+    # The active slot comes from boot. Matching live values still need a save.
+    if resistance is None and not bus_requested and slot == before["slot"] and before["config_loaded"]:
         return {**before, "save_performed": False}
 
     expected_slot = before["slot"] if slot is None else slot
+    original_bus = before["undervoltage_v"], before["overvoltage_v"]
+    expected_bus = (original_bus[0] if low is None else low, original_bus[1] if high is None else high)
+    if bus_requested:
+        _validate_threshold_pair(*expected_bus)
+    bus_changes = (low is not None and low != original_bus[0], high is not None and high != original_bus[1])
     config = board.axis0.motor.config
     original_rl = (config.phase_resistance, config.phase_inductance)
     rl_changed = resistance is not None and (resistance, inductance) != original_rl
@@ -198,20 +269,20 @@ def _save_connected_board(board, serial, parameters, reconnect, object_lost, *, 
             config.phase_resistance = resistance
             if (config.phase_resistance, config.phase_inductance) != (resistance, inductance):
                 raise RuntimeError("R/L 写入值与 RAM 回读不一致")
+        if any(bus_changes):
+            _write_bus_thresholds(board.config, expected_bus, bus_changes)
         current = _read_connected_board(board, serial)
         _require_idle(current)
+        if bus_requested and FLOAT_PAIR.pack(current["undervoltage_v"], current["overvoltage_v"]) != FLOAT_PAIR.pack(*expected_bus):
+            raise RuntimeError("母线阈值在保存前发生变化，请重新读取")
         # Replace any pending slot left by a failed save, including when the
-        # operator only edits R/L. The visible slot is the active boot value.
+        # operator edits other settings. The visible slot is the active boot value.
         if not board.rehab.set_network_slot(expected_slot):
             raise RuntimeError("板端拒绝写入网口通道")
     except Exception as error:
-        if rl_changed:
-            try:
-                restored = _restore_rl(board, serial, before)
-            except Exception:
-                restored = False
-            if not restored:
-                raise RuntimeError(f"保存未执行 · {error} · R/L 调整恢复未确认") from error
+        if rl_changed or any(bus_changes):
+            if not _restore_ram(board, serial, before, rl_changed=rl_changed, bus_changes=bus_changes):
+                raise RuntimeError(f"保存未执行 · {error} · RAM 恢复未确认，请重新读取") from error
         raise RuntimeError(f"保存未执行 · {error}") from error
 
     sent_at = clock()
@@ -224,14 +295,8 @@ def _save_connected_board(board, serial, parameters, reconnect, object_lost, *, 
         raise RuntimeError(f"保存未确认 · {error} · 请重连读回，避免重复写入") from error
     else:
         if save_result is False:
-            restored = False
-            try:
-                _require_idle(_read_connected_board(board, serial))
-                restored_slot = board.rehab.set_network_slot(before["slot"])
-                restored_rl = not rl_changed or _restore_rl(board, serial, before)
-                restored = restored_slot and restored_rl
-            except Exception:
-                pass
+            restored = _restore_ram(board, serial, before, rl_changed=rl_changed,
+                                    bus_changes=bus_changes, restore_slot=True)
             if restored:
                 raise RuntimeError("板端拒绝保存 · RAM 临时改动已撤回")
             raise RuntimeError("板端拒绝保存 · RAM 恢复未确认，请重启并读回")
@@ -245,17 +310,20 @@ def _save_connected_board(board, serial, parameters, reconnect, object_lost, *, 
                 after = _read_connected_board(other, serial)
                 elapsed_ms = int((clock() - sent_at) * 1000)
                 # A changed active slot proves the configuration was loaded at
-                # boot. For R/L-only writes, require a fresh Fibre object and an
+                # boot. With an unchanged slot, require a fresh Fibre object and an
                 # uptime discontinuity to reject USB-only re-enumeration.
                 slot_activated = expected_slot != before["slot"] and after["slot"] == expected_slot
                 continued_ms = (after["uptime_ms"] - current["uptime_ms"]) & 0xFFFFFFFF
                 restarted = after["uptime_ms"] <= elapsed_ms + 150 and abs(continued_ms - elapsed_ms) > 150
                 if slot_activated or restarted:
                     after_rl = (other.axis0.motor.config.phase_resistance, other.axis0.motor.config.phase_inductance)
+                    after_bus = after["undervoltage_v"], after["overvoltage_v"]
                     _require_idle(after)
                     if (not after["config_loaded"] or after["slot"] != expected_slot
-                            or RL_PAIR.pack(*after_rl) != RL_PAIR.pack(*expected_rl)):
+                            or FLOAT_PAIR.pack(*after_rl) != FLOAT_PAIR.pack(*expected_rl)):
                         raise RuntimeError("保存未确认 · 重启后的通道、NVM 状态或 R/L 与预期不一致")
+                    if FLOAT_PAIR.pack(*after_bus) != FLOAT_PAIR.pack(*expected_bus):
+                        raise RuntimeError("保存未确认 · 重启后的欠压或过压阈值与预期不一致")
                     return {**after, "save_performed": True}
         except object_lost:
             pass

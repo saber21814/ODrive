@@ -124,7 +124,7 @@ class DesktopApp:
         picker.bind("<<ComboboxSelected>>", self.switch_view)
         self.stop_button = ttk.Button(header, text="全组停止", style="Stop.TButton", command=self.stop)
         self.stop_button.grid(row=0, column=2, rowspan=2)
-        self.network_setup_button = ttk.Button(header, text="通过 USB 配置网口",
+        self.network_setup_button = ttk.Button(header, text="通过 USB 配置板卡",
                                                command=lambda: self.open_provisioning(network=True))
         self.network_setup_button.grid(row=0, column=3, rowspan=2, padx=(10, 0))
         self.network_setup_button.grid_remove()
