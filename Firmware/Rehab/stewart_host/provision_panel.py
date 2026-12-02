@@ -9,7 +9,7 @@ from tkinter import messagebox, ttk
 
 from open_loop_panel import save_settings
 from provision_profiles import bind_slot, check_slot, historical_profile, registered_slot
-from usb_provision import discover_usb_boards, read_usb_board, save_usb_board, verify_tcp_board
+from usb_provision import adopt_board_rl, discover_usb_boards, read_usb_board, save_usb_board, verify_tcp_board
 
 
 class ProvisionDialog(tk.Toplevel):
@@ -112,6 +112,8 @@ class ProvisionDialog(tk.Toplevel):
             row=7, column=0, columnspan=4, sticky="w", pady=(3, 10))
         self.close_button = ttk.Button(container, text="关闭", command=self.close)
         self.close_button.grid(row=8, column=0, sticky="w")
+        self.adopt_button = ttk.Button(container, text="使用板内 R/L", command=self.adopt_rl)
+        self.adopt_button.grid(row=8, column=1, sticky="w", padx=(8, 8))
         self.tcp_button = ttk.Button(container, text="验证网口", command=self.test_tcp)
         self.tcp_button.grid(row=8, column=2, sticky="e")
         self.save_button = ttk.Button(container, text="写入并保存", style="Start.TButton", command=self.save)
@@ -136,8 +138,7 @@ class ProvisionDialog(tk.Toplevel):
     def _change_fields(self, *_):
         idle = self.ready and self.future is None
         have_board = idle and self.board is not None and self.board["serial"] == self.serial.get()
-        board_idle = (have_board and self.board["axis_state"] == 1 and not self.board["pwm_enabled"]
-                      and not self.board["owner"] and not self.board["pending_state"])
+        board_idle = have_board and self._board_idle()
         write_uv = self.write_undervoltage.get()
         write_ov = self.write_overvoltage.get()
         options = self.write_rl.get() or self.write_network.get() or write_uv or write_ov
@@ -150,11 +151,17 @@ class ProvisionDialog(tk.Toplevel):
                 (self.uv_entry, have_board and write_uv), (self.ov_entry, have_board and write_ov),
                 (self.bus_preset, have_board),
                 (self.save_button, board_idle and options),
+                (self.adopt_button, board_idle),
                 (self.tcp_button, have_board and self.board["slot"] in range(1, 7)),
                 (self.close_button, self.future is None)):
             widget.state(("!disabled",) if enabled else ("disabled",))
         slot = self.slot.get()
         self.target_ip.set(f"192.168.11.{20 + int(slot)}:39400" if slot in tuple("123456") else "—")
+
+    def _board_idle(self):
+        board = self.board
+        return (board is not None and board["serial"] == self.serial.get() and board["axis_state"] == 1
+                and not board["pwm_enabled"] and not board["owner"] and not board["pending_state"])
 
     def _fill_bus_preset(self):
         self.undervoltage.set("8")
@@ -248,7 +255,7 @@ class ProvisionDialog(tk.Toplevel):
                 self.source.set("板内当前值。可在此填入已确认的历史 R/L。")
             suggested = registered_slot(settings, serial) or board["slot"]
             self.slot.set(str(suggested) if suggested in range(1, 7) else "")
-            self.note.set("核对待写入值后，勾选要保存的项目。")
+            self.note.set("可直接采用读回的板内 R/L，或勾选要另行写入的参数。")
 
         self._run(action, complete, "正在通过 USB 读取板卡…")
 
@@ -256,8 +263,11 @@ class ProvisionDialog(tk.Toplevel):
         self.board = board
         state = "IDLE" if board["axis_state"] == 1 else str(board["axis_state"])
         pwm = "开启" if board["pwm_enabled"] else "关闭"
-        self.current.set(f"板内当前通道 {board['slot']} · R {board['resistance_ohm']:.9g} Ω / "
-                         f"L {board['inductance_mh']:.9g} mH · {state} · PWM {pwm}")
+        pre_calibrated = "启用" if board["pre_calibrated"] else "关闭"
+        calibrated = "有效" if board["calibrated"] else "未就绪"
+        self.current.set(f"板卡 {board['serial']} · 通道 {board['slot']} · {state} · PWM {pwm}\n"
+                         f"板内 R {board['resistance_ohm']:.9g} Ω / L {board['inductance_mh']:.9g} mH · "
+                         f"方向 {board['direction']} · 预校准 {pre_calibrated} · 校准状态 {calibrated}")
         uv, ov = board["undervoltage_v"], board["overvoltage_v"]
         self.bus_status.set(f"板端母线读数 {board['voltage']:.2f} V · 板内欠压 {uv:.9g} V · 板内过压 {ov:.9g} V")
         if update_threshold_inputs:
@@ -275,6 +285,54 @@ class ProvisionDialog(tk.Toplevel):
         except (OSError, ValueError) as error:
             self.note.set(f"无法读取板卡登记 · {error}")
             return None
+
+    def adopt_rl(self):
+        if not self.ready or self.future is not None or not self._board_idle():
+            return
+        settings = self._settings()
+        if settings is None:
+            return
+        board = self.board
+        serial = board["serial"]
+        resistance = board["resistance_ohm"]
+        inductance = board["inductance_mh"]
+        if not all(math.isfinite(value) and value > 0 for value in (resistance, inductance)):
+            self.note.set("板内 R/L 须为有限正数。请重新读取，或通过「写入 R/L」处理已有数值。")
+            return
+        direction = board["direction"]
+        if direction not in (-1, 0, 1):
+            self.note.set("板内方向应为 −1、0 或 1。请核对板卡配置。")
+            return
+        target_direction = direction or 1
+        description = "\n".join((
+            f"板卡 {serial}",
+            f"采用板内 R {resistance:.9g} Ω / L {inductance:.9g} mH",
+            f"方向 {direction} → {target_direction} · 电机预校准启用",
+            "该操作直接采用板端回读值。确认后将保存并重启板卡。",
+        ))
+        if not messagebox.askyesno("使用板内 R/L", description, parent=self):
+            return
+        self.storage.set("正在保存并重启")
+        self.tcp.set("等待 TCP 验证")
+
+        def action():
+            if discover_usb_boards() != (serial,):
+                raise RuntimeError("USB 板卡已变化，请重新扫描")
+            return adopt_board_rl(serial, settings.get("firmware_repo"),
+                                  expected_resistance_ohm=resistance, expected_inductance_mh=inductance)
+
+        def complete(after):
+            self._show_board(after)
+            self.storage.set("已保存 · 重启后读回一致")
+            self.note.set("板内 R/L 已确认。电机供电正常后，在「实机网口 → 单杆调试」核对就绪，再手动启动。")
+
+        def failed():
+            self.board = None
+            self.storage.set("保存结果未确认")
+            self.current.set("请重新读取板卡，核对板内 R/L、方向和校准标志。")
+            self.bus_status.set("待重新读取母线阈值")
+
+        self._run(action, complete, "正在采用板内 R/L，等待同一板卡重启回读…", failed)
 
     def save(self):
         serial = self.serial.get()

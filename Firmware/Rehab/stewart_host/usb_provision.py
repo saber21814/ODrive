@@ -115,6 +115,8 @@ def _tools_path(repo_path):
 def _worker(serial, repo_path, parameters, timeout):
     _validate_serial(serial)
     tools = _tools_path(repo_path)
+    recovery = ("请重启板卡并重新读取，避免重复写入" if isinstance(parameters, dict)
+                else "请重新连接并读回，避免重复写入")
     try:
         result = subprocess.run(
             [sys.executable, "-B", str(Path(__file__).resolve()), serial, str(tools), json.dumps(parameters)],
@@ -123,7 +125,7 @@ def _worker(serial, repo_path, parameters, timeout):
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=timeout,
         )
     except subprocess.TimeoutExpired as error:
-        status = ("保存未确认 · USB 读回超时，请重新连接并读回，避免重复写入"
+        status = (f"保存未确认 · USB 读回超时，{recovery}"
                   if parameters is not None else "USB 读回超时")
         raise RuntimeError(status) from error
     if result.returncode:
@@ -132,10 +134,12 @@ def _worker(serial, repo_path, parameters, timeout):
     try:
         snapshot = json.loads(result.stdout.strip().splitlines()[-1])
     except (IndexError, json.JSONDecodeError) as error:
-        status = "保存未确认 · USB 未返回有效读回" if parameters is not None else "USB 未返回有效读回"
+        status = (f"保存未确认 · USB 未返回有效读回，{recovery}"
+                  if parameters is not None else "USB 未返回有效读回")
         raise RuntimeError(status) from error
     if not isinstance(snapshot, dict) or snapshot.get("serial") != serial:
-        raise RuntimeError("USB 子进程回读序列号不匹配")
+        detail = "USB 子进程回读序列号不匹配"
+        raise RuntimeError(f"保存未确认 · {detail}，{recovery}" if parameters is not None else detail)
     return snapshot
 
 
@@ -148,6 +152,12 @@ def save_usb_board(serial, repo_path=None, *, slot=None, resistance_ohm=None, in
     parameters = _requested_parameters(slot, resistance_ohm, inductance_mh,
                                        undervoltage_v=undervoltage_v, overvoltage_v=overvoltage_v)
     return _worker(serial, repo_path, parameters, USB_SAVE_TIMEOUT)
+
+
+def adopt_board_rl(serial, repo_path=None, *, expected_resistance_ohm, expected_inductance_mh):
+    _, resistance, inductance, _, _ = _requested_parameters(
+        None, expected_resistance_ohm, expected_inductance_mh)
+    return _worker(serial, repo_path, {"adopt_rl": (resistance, inductance)}, USB_SAVE_TIMEOUT)
 
 
 def _read_connected_board(board, serial):
@@ -173,6 +183,7 @@ def _read_connected_board(board, serial):
         "pwm_enabled": bool(motor.is_armed),
         "calibrated": bool(motor.is_calibrated),
         "pre_calibrated": bool(motor.config.pre_calibrated),
+        "direction": int(axis.encoder.config.direction),
         "axis_state": int(axis.current_state),
         "pending_state": int(axis.requested_state),
         "owner": int(rehab.owner),
@@ -233,14 +244,48 @@ def _restore_ram(board, serial, before, *, rl_changed, bus_changes, restore_slot
     return restored
 
 
+def _validate_current_gains(config, resistance, inductance):
+    try:
+        bandwidth = float(config.current_control_bandwidth)
+        p_gain = _f32(bandwidth * inductance)
+        plant_pole = _f32(resistance / inductance)
+        i_gain = _f32(plant_pole * p_gain)
+    except (OverflowError, struct.error) as error:
+        raise RuntimeError("R/L 会导致板端电流环增益溢出") from error
+    if not all(math.isfinite(value) for value in (p_gain, plant_pole, i_gain)):
+        raise RuntimeError("R/L 会导致板端电流环增益无效")
+
+
+def _require_board_rl(config, expected):
+    actual = (config.phase_resistance, config.phase_inductance)
+    if not all(math.isfinite(value) and value > 0 for value in actual):
+        raise RuntimeError("板内 R/L 须为有限正数，请先读取并核对原始数据")
+    if FLOAT_PAIR.pack(*actual) != FLOAT_PAIR.pack(*expected):
+        raise RuntimeError("板内 R/L 与确认值不同，请重新读取")
+    return actual
+
+
+def _restore_adoption(board, serial, before):
+    try:
+        _require_idle(_read_connected_board(board, serial))
+        axis = board.axis0
+        axis.motor.config.pre_calibrated = before["pre_calibrated"]
+        axis.encoder.config.direction = before["direction"]
+        restored = _read_connected_board(board, serial)
+        return all(restored[key] == before[key] for key in ("direction", "pre_calibrated", "calibrated"))
+    except Exception:
+        return False
+
+
 def _save_connected_board(board, serial, parameters, reconnect, object_lost, *, clock=time.perf_counter,
-                          sleep=time.sleep):
+                          sleep=time.sleep, adopted_rl=None):
     before = _read_connected_board(board, serial)
     _require_idle(before)
     slot, resistance, inductance, low, high = parameters
     bus_requested = low is not None or high is not None
     # The active slot comes from boot. Matching live values still need a save.
-    if resistance is None and not bus_requested and slot == before["slot"] and before["config_loaded"]:
+    if (adopted_rl is None and resistance is None and not bus_requested
+            and slot == before["slot"] and before["config_loaded"]):
         return {**before, "save_performed": False}
 
     expected_slot = before["slot"] if slot is None else slot
@@ -253,15 +298,20 @@ def _save_connected_board(board, serial, parameters, reconnect, object_lost, *, 
     original_rl = (config.phase_resistance, config.phase_inductance)
     rl_changed = resistance is not None and (resistance, inductance) != original_rl
     if resistance is not None:
-        try:
-            p_gain = _f32(float(config.current_control_bandwidth) * inductance)
-            plant_pole = _f32(resistance / inductance)
-            i_gain = _f32(plant_pole * p_gain)
-        except (OverflowError, struct.error) as error:
-            raise RuntimeError("R/L 会导致板端电流环增益溢出") from error
-        if not all(math.isfinite(value) for value in (p_gain, plant_pole, i_gain)):
-            raise RuntimeError("R/L 会导致板端电流环增益无效")
+        _validate_current_gains(config, resistance, inductance)
 
+    target_direction = before["direction"]
+    if adopted_rl is not None:
+        original_rl = _require_board_rl(config, adopted_rl)
+        if not float(config.current_control_bandwidth) > 0:
+            raise RuntimeError("板内电流环带宽无效")
+        _validate_current_gains(config, *original_rl)
+        if target_direction not in (-1, 0, 1):
+            raise RuntimeError("板内方向须为 0、+1 或 -1，请核对参数")
+        target_direction = target_direction or 1
+
+    adoption_started = False
+    slot_staged = False
     try:
         if rl_changed:
             # The setter updates PI gains, so establish a nonzero L first.
@@ -279,10 +329,29 @@ def _save_connected_board(board, serial, parameters, reconnect, object_lost, *, 
         # operator edits other settings. The visible slot is the active boot value.
         if not board.rehab.set_network_slot(expected_slot):
             raise RuntimeError("板端拒绝写入网口通道")
+        slot_staged = True
+        if adopted_rl is not None:
+            _require_board_rl(config, adopted_rl)
+            adoption_started = True
+            if target_direction != before["direction"]:
+                board.axis0.encoder.config.direction = target_direction
+            if int(board.axis0.encoder.config.direction) != target_direction:
+                raise RuntimeError("方向写入值与 RAM 回读不一致")
+            if not before["pre_calibrated"] or not before["calibrated"]:
+                config.pre_calibrated = True
+            current = _read_connected_board(board, serial)
+            _require_idle(current)
+            _require_board_rl(config, adopted_rl)
+            if not current["pre_calibrated"] or not current["calibrated"] or current["direction"] != target_direction:
+                raise RuntimeError("方向或校准标志与 RAM 回读不一致")
     except Exception as error:
-        if rl_changed or any(bus_changes):
-            if not _restore_ram(board, serial, before, rl_changed=rl_changed, bus_changes=bus_changes):
-                raise RuntimeError(f"保存未执行 · {error} · RAM 恢复未确认，请重新读取") from error
+        restored_adoption = not adoption_started or _restore_adoption(board, serial, before)
+        if rl_changed or any(bus_changes) or slot_staged:
+            if not _restore_ram(board, serial, before, rl_changed=rl_changed, bus_changes=bus_changes,
+                                restore_slot=slot_staged):
+                restored_adoption = False
+        if not restored_adoption:
+            raise RuntimeError(f"保存未执行 · {error} · RAM 恢复未确认，请重启并重新读取") from error
         raise RuntimeError(f"保存未执行 · {error}") from error
 
     sent_at = clock()
@@ -292,11 +361,15 @@ def _save_connected_board(board, serial, parameters, reconnect, object_lost, *, 
         # Save calls NVIC_SystemReset and can disconnect before returning.
         pass
     except Exception as error:
-        raise RuntimeError(f"保存未确认 · {error} · 请重连读回，避免重复写入") from error
+        retry_note = ("请重启并重新读取，避免重复写入" if adopted_rl is not None
+                      else "请重连读回，避免重复写入")
+        raise RuntimeError(f"保存未确认 · {error} · {retry_note}") from error
     else:
         if save_result is False:
             restored = _restore_ram(board, serial, before, rl_changed=rl_changed,
                                     bus_changes=bus_changes, restore_slot=True)
+            if adoption_started:
+                restored = _restore_adoption(board, serial, before) and restored
             if restored:
                 raise RuntimeError("板端拒绝保存 · RAM 临时改动已撤回")
             raise RuntimeError("板端拒绝保存 · RAM 恢复未确认，请重启并读回")
@@ -324,6 +397,9 @@ def _save_connected_board(board, serial, parameters, reconnect, object_lost, *, 
                         raise RuntimeError("保存未确认 · 重启后的通道、NVM 状态或 R/L 与预期不一致")
                     if FLOAT_PAIR.pack(*after_bus) != FLOAT_PAIR.pack(*expected_bus):
                         raise RuntimeError("保存未确认 · 重启后的欠压或过压阈值与预期不一致")
+                    if adopted_rl is not None and (after["direction"] != target_direction
+                                                     or not after["pre_calibrated"] or not after["calibrated"]):
+                        raise RuntimeError("保存未确认 · 重启后的方向或校准标志与预期不一致")
                     return {**after, "save_performed": True}
         except object_lost:
             pass
@@ -332,7 +408,9 @@ def _save_connected_board(board, serial, parameters, reconnect, object_lost, *, 
                 raise
             raise RuntimeError(f"保存未确认 · {error}") from error
         sleep(min(0.12, max(0.0, deadline - clock())))
-    raise RuntimeError("保存未确认 · 未读回同一块板的新启动配置，请重连读回，避免重复写入")
+    retry_note = ("请重启并重新读取，避免重复写入" if adopted_rl is not None
+                  else "请重连读回，避免重复写入")
+    raise RuntimeError(f"保存未确认 · 未读回同一块板的新启动配置，{retry_note}")
 
 
 def _native_operation(serial, tools, parameters):
@@ -358,6 +436,9 @@ def _native_operation(serial, tools, parameters):
         raise RuntimeError(f"原生 USB Fibre 未连接到 {serial}")
     if parameters is None:
         return _read_connected_board(board, serial)
+    if isinstance(parameters, dict):
+        return _save_connected_board(board, serial, (None,) * 5, discover, fibre.ObjectLostError,
+                                     adopted_rl=parameters["adopt_rl"])
     return _save_connected_board(board, serial, parameters, discover, fibre.ObjectLostError)
 
 

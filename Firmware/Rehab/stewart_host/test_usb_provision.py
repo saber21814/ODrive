@@ -1,4 +1,5 @@
 import struct
+import subprocess
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -7,7 +8,7 @@ from open_loop_link import OpenCommand
 from rh_transport import CommandRejected, ProtocolError
 from usb_provision import (
     BENCH_STATUS_COMMAND, BOARD_V13, _requested_parameters, _save_connected_board,
-    discover_usb_boards, verify_tcp_board,
+    adopt_board_rl, discover_usb_boards, verify_tcp_board,
 )
 
 
@@ -31,12 +32,22 @@ class Clock:
         self.now += seconds
 
 
+class MotorConfig(SimpleNamespace):
+    def __setattr__(self, key, value):
+        super().__setattr__(key, value)
+        self.writes.append((key, value))
+        if key == "pre_calibrated" and value:
+            self.motor.is_calibrated = True
+
+
 def fake_board(*, serial=SERIAL, slot=0, loaded=0, rl=(0.0, 0.0), limits=(8.0, 0.0),
-               uptime=1800, pwm=False, save_result=True):
-    conf = SimpleNamespace(phase_resistance=rl[0], phase_inductance=rl[1], pre_calibrated=False,
-                           current_control_bandwidth=1000.0)
-    motor = SimpleNamespace(is_armed=pwm, is_calibrated=False, config=conf)
-    axis = SimpleNamespace(current_state=1, requested_state=0, motor=motor)
+               uptime=1800, pwm=False, save_result=True, direction=0, pre_calibrated=False):
+    motor = SimpleNamespace(is_armed=pwm, is_calibrated=pre_calibrated)
+    motor.config = MotorConfig(phase_resistance=rl[0], phase_inductance=rl[1],
+                               pre_calibrated=pre_calibrated, current_control_bandwidth=1000.0,
+                               writes=[], motor=motor)
+    encoder = SimpleNamespace(config=SimpleNamespace(direction=direction))
+    axis = SimpleNamespace(current_state=1, requested_state=0, motor=motor, encoder=encoder)
     rehab = SimpleNamespace(
         board_revision=BOARD_V13, network_slot=slot, network_link=0, owner=0, network_state=0,
         network_last_error=0, uptime_ms=uptime, set_network_slot=Mock(return_value=True),
@@ -53,11 +64,73 @@ class UsbProvisionTest(unittest.TestCase):
     def setUp(self):
         self.clock = Clock()
 
-    def provision(self, initial, parameters, replacement=None):
+    def provision(self, initial, parameters, replacement=None, *, adopted_rl=None):
         return _save_connected_board(
             initial, SERIAL, parameters, lambda _timeout: replacement, UsbLost,
-            clock=self.clock, sleep=self.clock.sleep,
+            clock=self.clock, sleep=self.clock.sleep, adopted_rl=adopted_rl,
         )
+
+    def test_adopt_board_rl_preserves_rl_bus_and_channel(self):
+        for direction, expected in ((0, 1), (-1, -1)):
+            with self.subTest(direction=direction):
+                initial = fake_board(slot=4, loaded=15184, limits=(8.0, 28.0), rl=PAIR, direction=direction)
+                replacement = fake_board(slot=4, loaded=15184, limits=(8.0, 28.0), rl=PAIR, uptime=10,
+                                         direction=expected, pre_calibrated=True)
+                result = self.provision(initial, (None,) * 5, replacement, adopted_rl=PAIR)
+                self.assertEqual(result["direction"], expected)
+                self.assertTrue(result["calibrated"])
+                self.assertTrue(result["pre_calibrated"])
+                self.assertEqual(initial.axis0.motor.config.writes, [("pre_calibrated", True)])
+                self.assertEqual(initial.axis0.requested_state, 0)
+                initial.rehab.set_network_slot.assert_called_once_with(4)
+                initial.save_configuration.assert_called_once_with()
+                initial.clear_errors.assert_not_called()
+
+    def test_adopt_rejects_invalid_or_changed_board_rl_before_writing(self):
+        for actual, text in (((0.0, PAIR[1]), "有限正数"), ((float("nan"), PAIR[1]), "有限正数"),
+                             ((2.0, PAIR[1]), "与确认值不同")):
+            with self.subTest(actual=actual):
+                initial = fake_board(rl=actual)
+                with self.assertRaisesRegex(RuntimeError, text):
+                    self.provision(initial, (None,) * 5, adopted_rl=PAIR)
+                self.assertEqual(initial.axis0.motor.config.writes, [])
+                initial.rehab.set_network_slot.assert_not_called()
+                initial.save_configuration.assert_not_called()
+
+    def test_adopt_explicit_save_rejection_reports_latched_runtime_flag(self):
+        initial = fake_board(rl=PAIR, save_result=False)
+        with self.assertRaisesRegex(RuntimeError, "RAM 恢复未确认，请重启"):
+            self.provision(initial, (None,) * 5, adopted_rl=PAIR)
+        self.assertFalse(initial.axis0.motor.config.pre_calibrated)
+        self.assertTrue(initial.axis0.motor.is_calibrated)
+        self.assertEqual(initial.axis0.encoder.config.direction, 0)
+        initial.save_configuration.assert_called_once_with()
+
+    def test_adopt_requires_boot_readback_of_both_flags_and_direction(self):
+        for direction, persisted, runtime in ((0, True, True), (1, False, True), (1, True, False)):
+            with self.subTest(direction=direction, persisted=persisted, runtime=runtime):
+                initial = fake_board(rl=PAIR)
+                replacement = fake_board(rl=PAIR, loaded=15184, uptime=10, direction=direction,
+                                         pre_calibrated=persisted)
+                replacement.axis0.motor.is_calibrated = runtime
+                with self.assertRaisesRegex(RuntimeError, "重启后的方向或校准标志"):
+                    self.provision(initial, (None,) * 5, replacement, adopted_rl=PAIR)
+                initial.save_configuration.assert_called_once_with()
+
+    @patch("usb_provision._worker")
+    def test_adopt_uses_a_separate_operation_with_confirmed_rl(self, worker):
+        adopt_board_rl(SERIAL, expected_resistance_ohm=1.4220, expected_inductance_mh=1.0739)
+        self.assertEqual(worker.call_args.args[2], {"adopt_rl": PAIR})
+        with self.assertRaises(ValueError):
+            adopt_board_rl(SERIAL, expected_resistance_ohm=0, expected_inductance_mh=1.0739)
+        self.assertEqual(worker.call_count, 1)
+
+    @patch("usb_provision._tools_path", return_value="fixture-tools")
+    @patch("usb_provision.subprocess.run", side_effect=subprocess.TimeoutExpired("fixture", 19.0))
+    def test_adopt_worker_timeout_tells_operator_to_restart_the_board(self, runner, _tools):
+        with self.assertRaisesRegex(RuntimeError, "请重启板卡并重新读取"):
+            adopt_board_rl(SERIAL, expected_resistance_ohm=1.4220, expected_inductance_mh=1.0739)
+        runner.assert_called_once()
 
     def test_empty_nvm_usb_only_saves_slot_and_rl_once_after_loss(self):
         initial = fake_board()
