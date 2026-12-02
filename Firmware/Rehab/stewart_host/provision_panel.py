@@ -12,6 +12,9 @@ from provision_profiles import bind_slot, check_slot, historical_profile, regist
 from usb_provision import adopt_board_rl, discover_usb_boards, read_usb_board, save_usb_board, verify_tcp_board
 
 
+REGEN_CURRENT_PRESET = "-0.1"
+
+
 class ProvisionDialog(tk.Toplevel):
     def __init__(self, app, *, network, preferred_serial=""):
         super().__init__(app.root)
@@ -35,8 +38,10 @@ class ProvisionDialog(tk.Toplevel):
         self.write_network = tk.BooleanVar(value=network)
         self.write_undervoltage = tk.BooleanVar(value=False)
         self.write_overvoltage = tk.BooleanVar(value=False)
+        self.write_negative_current = tk.BooleanVar(value=False)
         self.undervoltage = tk.StringVar()
         self.overvoltage = tk.StringVar()
+        self.negative_current = tk.StringVar(value=REGEN_CURRENT_PRESET)
         self.bus_status = tk.StringVar(value="等待读取板卡")
         self.current = tk.StringVar(value="等待读取板卡")
         self.source = tk.StringVar()
@@ -46,7 +51,8 @@ class ProvisionDialog(tk.Toplevel):
         self.tcp = tk.StringVar(value="等待 TCP 验证")
         self.note = tk.StringVar(value="逐块接 USB。可仅使用 USB 供电。")
         self._layout()
-        for var in (self.write_rl, self.write_network, self.write_undervoltage, self.write_overvoltage, self.slot):
+        for var in (self.write_rl, self.write_network, self.write_undervoltage, self.write_overvoltage,
+                    self.write_negative_current, self.slot):
             var.trace_add("write", self._change_fields)
         self._change_fields()
         self.grab_set()
@@ -89,7 +95,8 @@ class ProvisionDialog(tk.Toplevel):
 
         bus = ttk.LabelFrame(container, text="母线保护阈值", padding=9)
         bus.grid(row=5, column=0, columnspan=4, sticky="ew", pady=(14, 0))
-        ttk.Label(bus, textvariable=self.bus_status).grid(row=0, column=0, columnspan=5, sticky="w", pady=(0, 6))
+        ttk.Label(bus, textvariable=self.bus_status, justify="left").grid(
+            row=0, column=0, columnspan=5, sticky="w", pady=(0, 6))
         self.uv_toggle = ttk.Checkbutton(bus, text="写入欠压 (V)", variable=self.write_undervoltage)
         self.uv_toggle.grid(row=1, column=0, sticky="w")
         self.uv_entry = ttk.Entry(bus, width=8, textvariable=self.undervoltage)
@@ -100,6 +107,13 @@ class ProvisionDialog(tk.Toplevel):
         self.ov_entry.grid(row=1, column=3, padx=(5, 12))
         self.bus_preset = ttk.Button(bus, text="填入 24 V 台架值", command=self._fill_bus_preset)
         self.bus_preset.grid(row=1, column=4, sticky="w")
+        regen = ttk.Frame(bus)
+        regen.grid(row=2, column=0, columnspan=5, sticky="w", pady=(6, 0))
+        self.regen_toggle = ttk.Checkbutton(regen, text="写入母线回生电流下限 (A)",
+                                            variable=self.write_negative_current)
+        self.regen_toggle.pack(side="left")
+        self.regen_entry = ttk.Entry(regen, width=8, textvariable=self.negative_current)
+        self.regen_entry.pack(side="left", padx=(5, 0))
 
         states = ttk.LabelFrame(container, text="验证状态", padding=9)
         states.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(14, 8))
@@ -141,7 +155,8 @@ class ProvisionDialog(tk.Toplevel):
         board_idle = have_board and self._board_idle()
         write_uv = self.write_undervoltage.get()
         write_ov = self.write_overvoltage.get()
-        options = self.write_rl.get() or self.write_network.get() or write_uv or write_ov
+        write_regen = self.write_negative_current.get()
+        options = self.write_rl.get() or self.write_network.get() or write_uv or write_ov or write_regen
         for widget, enabled in (
                 (self.scan_button, idle), (self.picker, idle), (self.read_button, idle and bool(self.serial.get())),
                 (self.rl_toggle, have_board), (self.net_toggle, have_board),
@@ -149,6 +164,7 @@ class ProvisionDialog(tk.Toplevel):
                 (self.slot_picker, have_board and self.write_network.get()),
                 (self.uv_toggle, have_board), (self.ov_toggle, have_board),
                 (self.uv_entry, have_board and write_uv), (self.ov_entry, have_board and write_ov),
+                (self.regen_toggle, have_board), (self.regen_entry, have_board and write_regen),
                 (self.bus_preset, have_board),
                 (self.save_button, board_idle and options),
                 (self.adopt_button, board_idle),
@@ -200,8 +216,10 @@ class ProvisionDialog(tk.Toplevel):
         self.inductance.set("")
         self.write_undervoltage.set(False)
         self.write_overvoltage.set(False)
+        self.write_negative_current.set(False)
         self.undervoltage.set("")
         self.overvoltage.set("")
+        self.negative_current.set(REGEN_CURRENT_PRESET)
         self.bus_status.set("等待读取板卡")
         self.slot.set("")
         self.storage.set("尚未确认 NVM")
@@ -269,7 +287,8 @@ class ProvisionDialog(tk.Toplevel):
                          f"板内 R {board['resistance_ohm']:.9g} Ω / L {board['inductance_mh']:.9g} mH · "
                          f"方向 {board['direction']} · 预校准 {pre_calibrated} · 校准状态 {calibrated}")
         uv, ov = board["undervoltage_v"], board["overvoltage_v"]
-        self.bus_status.set(f"板端母线读数 {board['voltage']:.2f} V · 板内欠压 {uv:.9g} V · 板内过压 {ov:.9g} V")
+        self.bus_status.set(f"板端母线读数 {board['voltage']:.2f} V · 板内欠压 {uv:.9g} V · 板内过压 {ov:.9g} V\n"
+                            f"板内母线回生电流下限 {board['negative_current_a']:g} A")
         if update_threshold_inputs:
             self.undervoltage.set(format(uv, ".9g"))
             self.overvoltage.set(format(ov, ".9g"))
@@ -344,6 +363,7 @@ class ProvisionDialog(tk.Toplevel):
         slot = None
         resistance = inductance = None
         undervoltage = overvoltage = None
+        negative_current = None
         summary = []
         try:
             if self.write_network.get():
@@ -371,11 +391,18 @@ class ProvisionDialog(tk.Toplevel):
                 ov = old_ov if overvoltage is None else overvoltage
                 if not (math.isfinite(ov) and 0 < uv < ov):
                     raise ValueError("阈值须满足 0 < 欠压 < 过压，单位 V")
+            if self.write_negative_current.get():
+                negative_current = float(self.negative_current.get())
+                if not math.isfinite(negative_current) or negative_current > 0:
+                    raise ValueError("母线回生电流下限须为有限的非正数，单位 A")
+                summary.append(f"母线回生电流下限 {self.board['negative_current_a']:g} A → {negative_current:g} A")
         except (ValueError, KeyError, TypeError) as error:
             self.note.set(f"无法写入 · {error}")
             return
         if not summary:
             return
+        if negative_current is not None:
+            summary.append("请确认供电与母线可吸收回生能量。多板共用母线时按总回生量核对。")
         description = "\n".join((f"板卡 {serial}", *summary, "",
                                   "将保存当前整份板载配置到 NVM 并重启。重启后核对同一序列号的读回值。"))
         if not messagebox.askyesno("确认写入并保存", description, parent=self):
@@ -388,7 +415,8 @@ class ProvisionDialog(tk.Toplevel):
                 raise RuntimeError("USB 板卡已变化，请重新扫描")
             return save_usb_board(serial, settings.get("firmware_repo"), slot=slot,
                                   resistance_ohm=resistance, inductance_mh=inductance,
-                                  undervoltage_v=undervoltage, overvoltage_v=overvoltage)
+                                  undervoltage_v=undervoltage, overvoltage_v=overvoltage,
+                                  negative_current_a=negative_current)
 
         def complete(board):
             self._show_board(board, update_threshold_inputs=True)

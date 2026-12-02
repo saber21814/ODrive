@@ -14,7 +14,9 @@ from usb_provision import (
 
 SERIAL = "339339703335"
 PAIR = _requested_parameters(None, 1.4220, 1.0739)[1:3]
-NO_THRESHOLDS = (None, None)
+NO_BUS_CHANGES = (None, None, None)
+REGEN_DEFAULT = struct.unpack("<f", struct.pack("<f", -0.01))[0]
+REGEN_PRESET = struct.unpack("<f", struct.pack("<f", -0.1))[0]
 
 
 class UsbLost(Exception):
@@ -41,7 +43,8 @@ class MotorConfig(SimpleNamespace):
 
 
 def fake_board(*, serial=SERIAL, slot=0, loaded=0, rl=(0.0, 0.0), limits=(8.0, 0.0),
-               uptime=1800, pwm=False, save_result=True, direction=0, pre_calibrated=False):
+               uptime=1800, pwm=False, save_result=True, direction=0, pre_calibrated=False,
+               regen=REGEN_DEFAULT):
     motor = SimpleNamespace(is_armed=pwm, is_calibrated=pre_calibrated)
     motor.config = MotorConfig(phase_resistance=rl[0], phase_inductance=rl[1],
                                pre_calibrated=pre_calibrated, current_control_bandwidth=1000.0,
@@ -54,7 +57,8 @@ def fake_board(*, serial=SERIAL, slot=0, loaded=0, rl=(0.0, 0.0), limits=(8.0, 0
     )
     return SimpleNamespace(
         serial_number=int(serial, 16), user_config_loaded=loaded, axis0=axis, rehab=rehab,
-        config=SimpleNamespace(dc_bus_undervoltage_trip_level=limits[0], dc_bus_overvoltage_trip_level=limits[1]),
+        config=SimpleNamespace(dc_bus_undervoltage_trip_level=limits[0], dc_bus_overvoltage_trip_level=limits[1],
+                               dc_max_negative_current=regen, enable_brake_resistor=False),
         vbus_voltage=3.5, error=0x300, save_configuration=Mock(return_value=save_result),
         clear_errors=Mock(),
     )
@@ -70,13 +74,48 @@ class UsbProvisionTest(unittest.TestCase):
             clock=self.clock, sleep=self.clock.sleep, adopted_rl=adopted_rl,
         )
 
+    def test_regen_only_saves_and_verifies_readback_in_usb_only_mode(self):
+        initial = fake_board(slot=6, loaded=15184, rl=PAIR, limits=(8.0, 28.0))
+        replacement = fake_board(slot=6, loaded=15184, rl=PAIR, limits=(8.0, 28.0), uptime=10, regen=REGEN_PRESET)
+        parameters = _requested_parameters(None, None, None, negative_current_a=-0.1)
+        result = self.provision(initial, parameters, replacement)
+        self.assertEqual(result["negative_current_a"], REGEN_PRESET)
+        self.assertEqual((result["undervoltage_v"], result["overvoltage_v"]), (8.0, 28.0))
+        self.assertEqual(result["slot"], 6)
+        self.assertEqual(initial.axis0.motor.config.writes, [])
+        self.assertFalse(initial.config.enable_brake_resistor)
+        initial.save_configuration.assert_called_once_with()
+        initial.clear_errors.assert_not_called()
+
+    def test_regen_returned_to_prior_value_when_save_is_rejected(self):
+        initial = fake_board(save_result=False)
+        parameters = _requested_parameters(None, None, None, negative_current_a=-0.1)
+        with self.assertRaisesRegex(RuntimeError, "RAM 临时改动已撤回"):
+            self.provision(initial, parameters)
+        self.assertEqual(initial.config.dc_max_negative_current, REGEN_DEFAULT)
+        initial.save_configuration.assert_called_once_with()
+
+    def test_regen_boot_mismatch_is_not_reported_as_saved(self):
+        initial = fake_board()
+        replacement = fake_board(loaded=15184, uptime=10)
+        parameters = _requested_parameters(None, None, None, negative_current_a=-0.1)
+        with self.assertRaisesRegex(RuntimeError, "重启后的母线回生电流下限"):
+            self.provision(initial, parameters, replacement)
+        initial.save_configuration.assert_called_once_with()
+
+    def test_regen_rejects_positive_nonfinite_and_unrepresentable_values(self):
+        for value in (0.1, True, float("nan"), float("inf"), float("-inf"), -1e50, -1e-60):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "回生电流下限"):
+                _requested_parameters(None, None, None, negative_current_a=value)
+        self.assertEqual(_requested_parameters(None, None, None, negative_current_a=0)[-1], 0.0)
+
     def test_adopt_board_rl_preserves_rl_bus_and_channel(self):
         for direction, expected in ((0, 1), (-1, -1)):
             with self.subTest(direction=direction):
                 initial = fake_board(slot=4, loaded=15184, limits=(8.0, 28.0), rl=PAIR, direction=direction)
                 replacement = fake_board(slot=4, loaded=15184, limits=(8.0, 28.0), rl=PAIR, uptime=10,
                                          direction=expected, pre_calibrated=True)
-                result = self.provision(initial, (None,) * 5, replacement, adopted_rl=PAIR)
+                result = self.provision(initial, (None,) * 6, replacement, adopted_rl=PAIR)
                 self.assertEqual(result["direction"], expected)
                 self.assertTrue(result["calibrated"])
                 self.assertTrue(result["pre_calibrated"])
@@ -92,7 +131,7 @@ class UsbProvisionTest(unittest.TestCase):
             with self.subTest(actual=actual):
                 initial = fake_board(rl=actual)
                 with self.assertRaisesRegex(RuntimeError, text):
-                    self.provision(initial, (None,) * 5, adopted_rl=PAIR)
+                    self.provision(initial, (None,) * 6, adopted_rl=PAIR)
                 self.assertEqual(initial.axis0.motor.config.writes, [])
                 initial.rehab.set_network_slot.assert_not_called()
                 initial.save_configuration.assert_not_called()
@@ -100,7 +139,7 @@ class UsbProvisionTest(unittest.TestCase):
     def test_adopt_explicit_save_rejection_reports_latched_runtime_flag(self):
         initial = fake_board(rl=PAIR, save_result=False)
         with self.assertRaisesRegex(RuntimeError, "RAM 恢复未确认，请重启"):
-            self.provision(initial, (None,) * 5, adopted_rl=PAIR)
+            self.provision(initial, (None,) * 6, adopted_rl=PAIR)
         self.assertFalse(initial.axis0.motor.config.pre_calibrated)
         self.assertTrue(initial.axis0.motor.is_calibrated)
         self.assertEqual(initial.axis0.encoder.config.direction, 0)
@@ -114,7 +153,7 @@ class UsbProvisionTest(unittest.TestCase):
                                          pre_calibrated=persisted)
                 replacement.axis0.motor.is_calibrated = runtime
                 with self.assertRaisesRegex(RuntimeError, "重启后的方向或校准标志"):
-                    self.provision(initial, (None,) * 5, replacement, adopted_rl=PAIR)
+                    self.provision(initial, (None,) * 6, replacement, adopted_rl=PAIR)
                 initial.save_configuration.assert_called_once_with()
 
     @patch("usb_provision._worker")
@@ -137,7 +176,7 @@ class UsbProvisionTest(unittest.TestCase):
         initial.save_configuration.side_effect = UsbLost
         replacement = fake_board(slot=6, loaded=15184, rl=PAIR, limits=(8.0, 28.0), uptime=200)
         self.clock.now = 0.8
-        result = self.provision(initial, (6, *PAIR, 8.0, 28.0), replacement)
+        result = self.provision(initial, (6, *PAIR, 8.0, 28.0, None), replacement)
         self.assertEqual(result["slot"], 6)
         self.assertEqual(result["config_loaded"], 15184)
         self.assertEqual(result["resistance_ohm"], PAIR[0])
@@ -170,7 +209,7 @@ class UsbProvisionTest(unittest.TestCase):
     def test_matching_threshold_still_saves_then_reads_boot_config(self):
         initial = fake_board(limits=(8.0, 28.0), loaded=15184)
         replacement = fake_board(limits=(8.0, 28.0), loaded=15184, uptime=10)
-        result = self.provision(initial, (None, None, None, None, 28.0), replacement)
+        result = self.provision(initial, (None, None, None, None, 28.0, None), replacement)
         self.assertTrue(result["save_performed"])
         initial.save_configuration.assert_called_once_with()
 
@@ -193,7 +232,7 @@ class UsbProvisionTest(unittest.TestCase):
                 initial = fake_board()
                 replacement = fake_board(loaded=15184, limits=limits, uptime=10)
                 with self.assertRaisesRegex(RuntimeError, "重启后的欠压或过压阈值"):
-                    self.provision(initial, (None, None, None, None, 28.0), replacement)
+                    self.provision(initial, (None, None, None, None, 28.0, None), replacement)
                 initial.save_configuration.assert_called_once_with()
 
     def test_refused_ram_write_restores_first_threshold(self):
@@ -205,7 +244,7 @@ class UsbProvisionTest(unittest.TestCase):
         initial = fake_board(limits=(7.0, 20.0))
         initial.config = BoardWithReadOnlyOvervoltage(**vars(initial.config))
         with self.assertRaisesRegex(RuntimeError, "与 RAM 回读不一致"):
-            self.provision(initial, (None, None, None, 8.0, 28.0))
+            self.provision(initial, (None, None, None, 8.0, 28.0, None))
         self.assertEqual(initial.config.dc_bus_undervoltage_trip_level, 7.0)
         initial.save_configuration.assert_not_called()
 
@@ -219,7 +258,7 @@ class UsbProvisionTest(unittest.TestCase):
 
         initial.rehab.set_network_slot.side_effect = set_slot
         replacement = fake_board(slot=4, loaded=15184, rl=PAIR, uptime=10)
-        result = self.provision(initial, (None, *PAIR, *NO_THRESHOLDS), replacement)
+        result = self.provision(initial, (None, *PAIR, *NO_BUS_CHANGES), replacement)
         self.assertEqual(result["slot"], 4)
         self.assertEqual(initial.rehab.pending_slot, 4)
         initial.save_configuration.assert_called_once_with()
@@ -227,7 +266,7 @@ class UsbProvisionTest(unittest.TestCase):
 
     def test_slot_only_already_configured_is_noop(self):
         initial = fake_board(slot=6, loaded=15184)
-        result = self.provision(initial, (6, None, None, *NO_THRESHOLDS))
+        result = self.provision(initial, (6, None, None, *NO_BUS_CHANGES))
         self.assertEqual(result["slot"], 6)
         self.assertFalse(result["save_performed"])
         initial.rehab.set_network_slot.assert_not_called()
@@ -245,7 +284,7 @@ class UsbProvisionTest(unittest.TestCase):
                     return replacement
 
                 with self.assertRaisesRegex(RuntimeError, "保存未确认"):
-                    _save_connected_board(initial, SERIAL, (None, *PAIR, *NO_THRESHOLDS), reconnect, UsbLost,
+                    _save_connected_board(initial, SERIAL, (None, *PAIR, *NO_BUS_CHANGES), reconnect, UsbLost,
                                           clock=clock, sleep=clock.sleep)
                 initial.save_configuration.assert_called_once_with()
 
@@ -255,7 +294,7 @@ class UsbProvisionTest(unittest.TestCase):
                 initial = fake_board(slot=6, loaded=15184)
                 replacement = fake_board(slot=6, loaded=loaded, rl=rl, uptime=10)
                 with self.assertRaisesRegex(RuntimeError, "保存未确认"):
-                    self.provision(initial, (None, *PAIR, *NO_THRESHOLDS), replacement)
+                    self.provision(initial, (None, *PAIR, *NO_BUS_CHANGES), replacement)
                 initial.save_configuration.assert_called_once_with()
 
     def test_identity_armed_or_owned_stops_before_writing(self):
@@ -264,7 +303,7 @@ class UsbProvisionTest(unittest.TestCase):
         boards[-1].axis0.requested_state = 9
         for board in boards:
             with self.subTest(board=board), self.assertRaises(RuntimeError):
-                self.provision(board, (6, *PAIR, 8.0, 28.0))
+                self.provision(board, (6, *PAIR, 8.0, 28.0, None))
             self.assertEqual(board.config.dc_bus_overvoltage_trip_level, 0.0)
             board.rehab.set_network_slot.assert_not_called()
             board.save_configuration.assert_not_called()
@@ -273,7 +312,7 @@ class UsbProvisionTest(unittest.TestCase):
         initial = fake_board()
         initial.rehab.set_network_slot.return_value = False
         with self.assertRaisesRegex(RuntimeError, "拒绝写入网口"):
-            self.provision(initial, (6, *PAIR, 8.0, 28.0))
+            self.provision(initial, (6, *PAIR, 8.0, 28.0, None))
         conf = initial.axis0.motor.config
         self.assertEqual((conf.phase_resistance, conf.phase_inductance), (0.0, 0.0))
         self.assertEqual(initial.config.dc_bus_overvoltage_trip_level, 0.0)
@@ -282,7 +321,7 @@ class UsbProvisionTest(unittest.TestCase):
     def test_declined_save_is_never_repeated(self):
         initial = fake_board(limits=(7.0, 0.0), save_result=False)
         with self.assertRaisesRegex(RuntimeError, "RAM 临时改动已撤回"):
-            self.provision(initial, (6, *PAIR, 8.0, 28.0))
+            self.provision(initial, (6, *PAIR, 8.0, 28.0, None))
         initial.save_configuration.assert_called_once_with()
         self.assertEqual([call.args[0] for call in initial.rehab.set_network_slot.call_args_list], [6, 0])
         self.assertEqual(initial.axis0.motor.config.phase_resistance, 0.0)
@@ -305,9 +344,9 @@ class UsbProvisionTest(unittest.TestCase):
                                             (None, 1, 1e-60)):
             with self.subTest(slot=slot, resistance=resistance, inductance=inductance), self.assertRaises(ValueError):
                 _requested_parameters(slot, resistance, inductance)
-        slot, resistance, inductance, low, high = _requested_parameters(None, 1.422, 1.0739)
+        slot, resistance, inductance, low, high, regen = _requested_parameters(None, 1.422, 1.0739)
         self.assertIsNone(slot)
-        self.assertEqual((low, high), NO_THRESHOLDS)
+        self.assertEqual((low, high, regen), NO_BUS_CHANGES)
         self.assertEqual(resistance, struct.unpack("<f", struct.pack("<f", 1.422))[0])
         self.assertEqual(inductance, struct.unpack("<f", struct.pack("<f", 0.0010739))[0])
 
@@ -317,7 +356,7 @@ class UsbProvisionTest(unittest.TestCase):
             with self.subTest(low=low, high=high), self.assertRaisesRegex(ValueError, "阈值"):
                 _requested_parameters(None, None, None, undervoltage_v=low, overvoltage_v=high)
         result = _requested_parameters(None, None, None, overvoltage_v=28.1)
-        self.assertEqual(result, (None, None, None, None, struct.unpack("<f", struct.pack("<f", 28.1))[0]))
+        self.assertEqual(result, (None, None, None, None, struct.unpack("<f", struct.pack("<f", 28.1))[0], None))
 
     @patch("usb_provision.usb_drivers", return_value=(None, None))
     @patch("usb_provision.usb_ports")

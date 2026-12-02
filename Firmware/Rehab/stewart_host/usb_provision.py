@@ -77,17 +77,35 @@ def _validate_threshold_pair(low, high):
         raise ValueError("母线阈值须满足 0 < 欠压 < 过压，请检查未勾选项的板内值")
 
 
-def _requested_parameters(slot, resistance_ohm, inductance_mh, *, undervoltage_v=None, overvoltage_v=None):
+def _requested_negative_current(value):
+    if value is None:
+        return None
+    message = "母线回生电流下限须为有限非正数，单位 A"
+    if isinstance(value, bool):
+        raise ValueError(message)
+    try:
+        current = float(value)
+        rounded = _f32(current)
+    except (TypeError, ValueError, OverflowError, struct.error) as error:
+        raise ValueError(message) from error
+    if not math.isfinite(rounded) or current > 0 or (rounded == 0 and current != 0):
+        raise ValueError(message)
+    return rounded
+
+
+def _requested_parameters(slot, resistance_ohm, inductance_mh, *, undervoltage_v=None, overvoltage_v=None,
+                          negative_current_a=None):
     if slot is not None:
         _validate_slot(slot)
     low = _requested_threshold(undervoltage_v, "欠压")
     high = _requested_threshold(overvoltage_v, "过压")
+    regen = _requested_negative_current(negative_current_a)
     if low is not None and high is not None:
         _validate_threshold_pair(low, high)
     if resistance_ohm is None and inductance_mh is None:
-        if slot is None and low is None and high is None:
-            raise ValueError("请选择要写入的网口通道、R/L 或母线阈值")
-        return slot, None, None, low, high
+        if slot is None and low is None and high is None and regen is None:
+            raise ValueError("请选择要写入的网口通道、R/L 或母线保护参数")
+        return slot, None, None, low, high, regen
     if resistance_ohm is None or inductance_mh is None:
         raise ValueError("R/L 须成对填写")
     if isinstance(resistance_ohm, bool) or isinstance(inductance_mh, bool):
@@ -99,7 +117,7 @@ def _requested_parameters(slot, resistance_ohm, inductance_mh, *, undervoltage_v
         raise ValueError("R/L 须为有限正数") from error
     if not all(math.isfinite(value) and value > 0 for value in (resistance, inductance)):
         raise ValueError("R/L 须为有限正数")
-    return slot, resistance, inductance, low, high
+    return slot, resistance, inductance, low, high, regen
 
 
 def _tools_path(repo_path):
@@ -148,14 +166,15 @@ def read_usb_board(serial, repo_path=None):
 
 
 def save_usb_board(serial, repo_path=None, *, slot=None, resistance_ohm=None, inductance_mh=None,
-                   undervoltage_v=None, overvoltage_v=None):
+                   undervoltage_v=None, overvoltage_v=None, negative_current_a=None):
     parameters = _requested_parameters(slot, resistance_ohm, inductance_mh,
-                                       undervoltage_v=undervoltage_v, overvoltage_v=overvoltage_v)
+                                       undervoltage_v=undervoltage_v, overvoltage_v=overvoltage_v,
+                                       negative_current_a=negative_current_a)
     return _worker(serial, repo_path, parameters, USB_SAVE_TIMEOUT)
 
 
 def adopt_board_rl(serial, repo_path=None, *, expected_resistance_ohm, expected_inductance_mh):
-    _, resistance, inductance, _, _ = _requested_parameters(
+    _, resistance, inductance, _, _, _ = _requested_parameters(
         None, expected_resistance_ohm, expected_inductance_mh)
     return _worker(serial, repo_path, {"adopt_rl": (resistance, inductance)}, USB_SAVE_TIMEOUT)
 
@@ -179,6 +198,7 @@ def _read_connected_board(board, serial):
         "voltage": float(board.vbus_voltage),
         "undervoltage_v": low,
         "overvoltage_v": high,
+        "negative_current_a": float(board.config.dc_max_negative_current),
         "phy_link": bool(rehab.network_link),
         "pwm_enabled": bool(motor.is_armed),
         "calibrated": bool(motor.is_calibrated),
@@ -214,7 +234,7 @@ def _write_bus_thresholds(config, target, changes):
         raise RuntimeError("母线阈值写入值与 RAM 回读不一致")
 
 
-def _restore_ram(board, serial, before, *, rl_changed, bus_changes, restore_slot=False):
+def _restore_ram(board, serial, before, *, rl_changed, bus_changes, regen_changed=False, restore_slot=False):
     try:
         _require_idle(_read_connected_board(board, serial))
     except Exception:
@@ -229,6 +249,13 @@ def _restore_ram(board, serial, before, *, rl_changed, bus_changes, restore_slot
     if any(bus_changes):
         try:
             _write_bus_thresholds(board.config, (before["undervoltage_v"], before["overvoltage_v"]), bus_changes)
+        except Exception:
+            restored = False
+    if regen_changed:
+        try:
+            original = before["negative_current_a"]
+            board.config.dc_max_negative_current = original
+            restored = F32.pack(board.config.dc_max_negative_current) == F32.pack(original) and restored
         except Exception:
             restored = False
     if rl_changed:
@@ -281,10 +308,10 @@ def _save_connected_board(board, serial, parameters, reconnect, object_lost, *, 
                           sleep=time.sleep, adopted_rl=None):
     before = _read_connected_board(board, serial)
     _require_idle(before)
-    slot, resistance, inductance, low, high = parameters
+    slot, resistance, inductance, low, high, regen = parameters
     bus_requested = low is not None or high is not None
     # The active slot comes from boot. Matching live values still need a save.
-    if (adopted_rl is None and resistance is None and not bus_requested
+    if (adopted_rl is None and resistance is None and not bus_requested and regen is None
             and slot == before["slot"] and before["config_loaded"]):
         return {**before, "save_performed": False}
 
@@ -294,6 +321,9 @@ def _save_connected_board(board, serial, parameters, reconnect, object_lost, *, 
     if bus_requested:
         _validate_threshold_pair(*expected_bus)
     bus_changes = (low is not None and low != original_bus[0], high is not None and high != original_bus[1])
+    original_regen = before["negative_current_a"]
+    expected_regen = original_regen if regen is None else regen
+    regen_changed = regen is not None and F32.pack(regen) != F32.pack(original_regen)
     config = board.axis0.motor.config
     original_rl = (config.phase_resistance, config.phase_inductance)
     rl_changed = resistance is not None and (resistance, inductance) != original_rl
@@ -321,10 +351,14 @@ def _save_connected_board(board, serial, parameters, reconnect, object_lost, *, 
                 raise RuntimeError("R/L 写入值与 RAM 回读不一致")
         if any(bus_changes):
             _write_bus_thresholds(board.config, expected_bus, bus_changes)
+        if regen_changed:
+            board.config.dc_max_negative_current = expected_regen
         current = _read_connected_board(board, serial)
         _require_idle(current)
         if bus_requested and FLOAT_PAIR.pack(current["undervoltage_v"], current["overvoltage_v"]) != FLOAT_PAIR.pack(*expected_bus):
             raise RuntimeError("母线阈值在保存前发生变化，请重新读取")
+        if regen is not None and F32.pack(current["negative_current_a"]) != F32.pack(expected_regen):
+            raise RuntimeError("母线回生电流下限与 RAM 回读不一致")
         # Replace any pending slot left by a failed save, including when the
         # operator edits other settings. The visible slot is the active boot value.
         if not board.rehab.set_network_slot(expected_slot):
@@ -346,9 +380,9 @@ def _save_connected_board(board, serial, parameters, reconnect, object_lost, *, 
                 raise RuntimeError("方向或校准标志与 RAM 回读不一致")
     except Exception as error:
         restored_adoption = not adoption_started or _restore_adoption(board, serial, before)
-        if rl_changed or any(bus_changes) or slot_staged:
+        if rl_changed or any(bus_changes) or regen_changed or slot_staged:
             if not _restore_ram(board, serial, before, rl_changed=rl_changed, bus_changes=bus_changes,
-                                restore_slot=slot_staged):
+                                regen_changed=regen_changed, restore_slot=slot_staged):
                 restored_adoption = False
         if not restored_adoption:
             raise RuntimeError(f"保存未执行 · {error} · RAM 恢复未确认，请重启并重新读取") from error
@@ -367,7 +401,7 @@ def _save_connected_board(board, serial, parameters, reconnect, object_lost, *, 
     else:
         if save_result is False:
             restored = _restore_ram(board, serial, before, rl_changed=rl_changed,
-                                    bus_changes=bus_changes, restore_slot=True)
+                                    bus_changes=bus_changes, regen_changed=regen_changed, restore_slot=True)
             if adoption_started:
                 restored = _restore_adoption(board, serial, before) and restored
             if restored:
@@ -397,6 +431,8 @@ def _save_connected_board(board, serial, parameters, reconnect, object_lost, *, 
                         raise RuntimeError("保存未确认 · 重启后的通道、NVM 状态或 R/L 与预期不一致")
                     if FLOAT_PAIR.pack(*after_bus) != FLOAT_PAIR.pack(*expected_bus):
                         raise RuntimeError("保存未确认 · 重启后的欠压或过压阈值与预期不一致")
+                    if F32.pack(after["negative_current_a"]) != F32.pack(expected_regen):
+                        raise RuntimeError("保存未确认 · 重启后的母线回生电流下限与预期不一致")
                     if adopted_rl is not None and (after["direction"] != target_direction
                                                      or not after["pre_calibrated"] or not after["calibrated"]):
                         raise RuntimeError("保存未确认 · 重启后的方向或校准标志与预期不一致")
@@ -437,7 +473,7 @@ def _native_operation(serial, tools, parameters):
     if parameters is None:
         return _read_connected_board(board, serial)
     if isinstance(parameters, dict):
-        return _save_connected_board(board, serial, (None,) * 5, discover, fibre.ObjectLostError,
+        return _save_connected_board(board, serial, (None,) * 6, discover, fibre.ObjectLostError,
                                      adopted_rl=parameters["adopt_rl"])
     return _save_connected_board(board, serial, parameters, discover, fibre.ObjectLostError)
 
