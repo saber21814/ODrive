@@ -11,9 +11,11 @@ import time
 import unittest
 import zlib
 
-from open_loop_link import OpenCommand, OpenLoopLink, OpenPhase
+from fault_history import FaultHistory
+from open_loop_link import STATUS, OpenCommand, OpenLoopLink, OpenPhase
 from rh_transport import Command, HEADER, IDENTITY, WORD
 from test_open_loop_link import BoardModel, DEFAULT_ROWS
+from usb_provision import BENCH_STATUS, BENCH_STATUS_COMMAND, BOARD_V13
 
 
 class NetworkBoard(BoardModel):
@@ -21,6 +23,7 @@ class NetworkBoard(BoardModel):
         super().__init__(slot, events)
         self.reported_slot = self.reported_serial = slot
         self.reply_delay = 0
+        self.system_fault = 0
 
     def handle(self, command, payload):
         if self.unplugged:
@@ -34,7 +37,18 @@ class NetworkBoard(BoardModel):
                 return WORD.pack(10)
             self.phase, self.outcome = OpenPhase.IDLE, 0
             return WORD.pack(0)
-        return super().handle(command, payload)
+        if command == BENCH_STATUS_COMMAND:
+            self.events.append((time.perf_counter(), self.slot, "write", command))
+            armed = self.phase == OpenPhase.ACTIVE
+            return WORD.pack(0) + BENCH_STATUS.pack(
+                BOARD_V13, 6, 9 if armed else 1, 0, int(armed) | 6, 1, 0, 0, 0, 0, 0,
+                0x800 if self.system_fault else 0, 24.0, 8.0, 28.0, 3.0, self.system_fault, 0, 0, 0, 0, 0)
+        reply = super().handle(command, payload)
+        if command == OpenCommand.STATUS and reply and self.system_fault:
+            words = list(STATUS.unpack_from(reply, WORD.size))
+            words[7] = 0x800
+            return WORD.pack(0) + STATUS.pack(*words)
+        return reply
 
 
 class Handler(socketserver.StreamRequestHandler):
@@ -87,7 +101,7 @@ class TcpOpenLoopTest(unittest.TestCase):
             {"slot": slot, "serial": f"{slot:012X}" if slot in slots else ""} for slot in range(1, 7)
         ]}), encoding="utf-8")
 
-    def start(self, slots=range(1, 7)):
+    def start(self, slots=range(1, 7), *, history=None):
         for slot in slots:
             server = self.resources.enter_context(BoardServer(("127.0.0.1", 0), Handler))
             server.board = self.boards[slot - 1]
@@ -96,7 +110,8 @@ class TcpOpenLoopTest(unittest.TestCase):
             thread.start()
             self.resources.callback(server.shutdown)
         link = OpenLoopLink(self.boards_path, ethernet=True,
-                            address_for=lambda slot: self.addresses.get(slot, ("127.0.0.1", 0)))
+                            address_for=lambda slot: self.addresses.get(slot, ("127.0.0.1", 0)),
+                            fault_history=history)
         link.start()
         self.resources.callback(self.finish, link)
         return link
@@ -117,6 +132,53 @@ class TcpOpenLoopTest(unittest.TestCase):
 
     def writes(self, command):
         return [slot for _, slot, kind, code in self.events if kind == "write" and code == command]
+
+    def history(self):
+        history = FaultHistory(self.boards_path.parent / "faults")
+        self.resources.callback(history.close)
+        return history
+
+    def test_group_regen_fault_is_read_after_stop_and_all_peers_are_distinct(self):
+        history = self.history()
+        for board in self.boards:
+            board.motion_time = 2.0
+        link = self.start(history=history)
+        self.until(link, lambda v: v["ready"])
+        self.assertTrue(link.run([DEFAULT_ROWS[0]] * 6, 2500, action="Y", direction="反向"))
+        self.until(link, lambda v: v["state"] == "running")
+        self.boards[0].phase, self.boards[0].outcome = OpenPhase.FAULT, 6
+        self.boards[0].travelled = 20.0
+        self.boards[0].system_fault = 0x8
+        result = self.until(link, lambda v: v["state"] == "fault" and not v["busy"])
+        self.assertIn("母线回生过流", result["reason"])
+        self.assertTrue(history.flush(1))
+        event, = history.records()
+        self.assertEqual((event["action"], event["direction"]), ("Y", "反向"))
+        self.assertTrue(event["stop_confirmed"])
+        first, *peers = event["rods"]
+        self.assertEqual((first["role"], first["faults"]["system"], first["travelled_rad"]),
+                         ("first_reported", 0x8, 20.0))
+        self.assertTrue(all(rod["role"] == "group_stopped" for rod in peers))
+        self.assertEqual(self.writes(BENCH_STATUS_COMMAND), [1])
+        stop_times = [ts for ts, _, kind, cmd in self.events if kind == "write" and cmd == OpenCommand.STOP]
+        reads = [ts for ts, _, kind, cmd in self.events if kind == "write" and cmd == BENCH_STATUS_COMMAND]
+        self.assertGreater(reads[0], max(stop_times))
+
+    def test_two_faults_in_same_poll_are_both_first_reported(self):
+        history = self.history()
+        for board in self.boards:
+            board.motion_time = 2.0
+        link = self.start(history=history)
+        self.until(link, lambda v: v["ready"])
+        self.assertTrue(link.run([DEFAULT_ROWS[0]] * 6, 2500))
+        self.until(link, lambda v: v["state"] == "running")
+        for board, fault in zip(self.boards[:2], (0x8, 0x4)):
+            board.phase, board.outcome, board.system_fault = OpenPhase.FAULT, 6, fault
+        self.until(link, lambda v: v["state"] == "fault" and not v["busy"])
+        self.assertTrue(history.flush(1))
+        event, = history.records()
+        first = [rod for rod in event["rods"] if rod["role"] == "first_reported"]
+        self.assertEqual([(rod["slot"], rod["faults"]["system"]) for rod in first], [(1, 8), (2, 4)])
 
     def test_six_independent_tcp_endpoints_schedule_common_time(self):
         link = self.start()
@@ -167,7 +229,8 @@ class TcpOpenLoopTest(unittest.TestCase):
     def test_disconnect_sends_stop_to_healthy_peers_without_restart(self):
         for board in self.boards:
             board.motion_time = 2
-        link = self.start()
+        history = self.history()
+        link = self.start(history=history)
         self.until(link, lambda v: v["ready"])
         self.assertTrue(link.run(DEFAULT_ROWS, 2500))
         self.until(link, lambda v: v["state"] == "running")
@@ -177,6 +240,19 @@ class TcpOpenLoopTest(unittest.TestCase):
         self.assertEqual(sorted(set(self.writes(OpenCommand.STOP)) - {1}), [2, 3, 4, 5, 6])
         self.assertFalse(link.snapshot()["ready"])
         self.assertEqual(sorted(self.writes(OpenCommand.START_AT)), list(range(1, 7)))
+        self.assertTrue(history.flush(1))
+        event, = history.records()
+        self.assertFalse(event["stop_confirmed"])
+        self.assertEqual(event["rods"][0]["role"], "first_reported")
+        self.assertFalse(self.writes(BENCH_STATUS_COMMAND))
+        self.boards[0].phase, self.boards[0].outcome = OpenPhase.FAULT, 3
+        self.boards[0].unplugged = False
+        self.until(link, lambda v: v["stop_confirmed"] and not v["busy"])
+        self.assertTrue(history.flush(1))
+        recovered, = history.records()
+        self.assertEqual(recovered["id"], event["id"])
+        self.assertTrue(recovered["stop_confirmed"])
+        self.assertEqual(recovered["rods"][0]["details"]["readback"]["details"]["source"], "tcp_bench_status")
 
     def test_missing_schedule_reply_never_sends_first_heartbeat(self):
         self.boards[0].no_ack = OpenCommand.START_AT

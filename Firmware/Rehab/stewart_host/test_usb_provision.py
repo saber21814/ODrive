@@ -8,7 +8,7 @@ from open_loop_link import OpenCommand
 from rh_transport import CommandRejected, ProtocolError
 from usb_provision import (
     BENCH_STATUS_COMMAND, BOARD_V13, _requested_parameters, _save_connected_board,
-    adopt_board_rl, discover_usb_boards, verify_tcp_board,
+    adopt_board_rl, discover_usb_boards, save_usb_board, verify_tcp_board,
 )
 
 
@@ -44,7 +44,7 @@ class MotorConfig(SimpleNamespace):
 
 def fake_board(*, serial=SERIAL, slot=0, loaded=0, rl=(0.0, 0.0), limits=(8.0, 0.0),
                uptime=1800, pwm=False, save_result=True, direction=0, pre_calibrated=False,
-               regen=REGEN_DEFAULT):
+               regen=REGEN_DEFAULT, brake=(2.0, False), brake_armed=False):
     motor = SimpleNamespace(is_armed=pwm, is_calibrated=pre_calibrated)
     motor.config = MotorConfig(phase_resistance=rl[0], phase_inductance=rl[1],
                                pre_calibrated=pre_calibrated, current_control_bandwidth=1000.0,
@@ -58,7 +58,9 @@ def fake_board(*, serial=SERIAL, slot=0, loaded=0, rl=(0.0, 0.0), limits=(8.0, 0
     return SimpleNamespace(
         serial_number=int(serial, 16), user_config_loaded=loaded, axis0=axis, rehab=rehab,
         config=SimpleNamespace(dc_bus_undervoltage_trip_level=limits[0], dc_bus_overvoltage_trip_level=limits[1],
-                               dc_max_negative_current=regen, enable_brake_resistor=False),
+                               dc_max_negative_current=regen, brake_resistance=brake[0],
+                               enable_brake_resistor=brake[1]),
+        brake_resistor_armed=brake_armed,
         vbus_voltage=3.5, error=0x300, save_configuration=Mock(return_value=save_result),
         clear_errors=Mock(),
     )
@@ -68,11 +70,69 @@ class UsbProvisionTest(unittest.TestCase):
     def setUp(self):
         self.clock = Clock()
 
-    def provision(self, initial, parameters, replacement=None, *, adopted_rl=None):
+    def provision(self, initial, parameters, replacement=None, *, adopted_rl=None, brake=None):
         return _save_connected_board(
             initial, SERIAL, parameters, lambda _timeout: replacement, UsbLost,
-            clock=self.clock, sleep=self.clock.sleep, adopted_rl=adopted_rl,
+            clock=self.clock, sleep=self.clock.sleep, adopted_rl=adopted_rl, brake=brake,
         )
+
+    @patch("usb_provision._worker")
+    def test_brake_accepts_only_valid_resistance_and_explicit_enable_state(self, worker):
+        for resistance, enabled in ((None, True), (20, None), (20, 1), (0, False), (True, False),
+                                    (float("nan"), True), (float("inf"), True), (1e-50, True)):
+            with self.subTest(resistance=resistance, enabled=enabled), self.assertRaises(ValueError):
+                save_usb_board(SERIAL, brake_resistance_ohm=resistance, brake_enabled=enabled)
+        worker.assert_not_called()
+        save_usb_board(SERIAL, brake_resistance_ohm=20, brake_enabled=False)
+        self.assertEqual(worker.call_args.args[2], {"parameters": (None,) * 6, "brake": (20.0, False)})
+
+    def test_brake_only_save_checks_confirmed_configuration_after_reboot(self):
+        class Config(SimpleNamespace):
+            def __setattr__(self, field, value):
+                writes.append((field, value))
+                super().__setattr__(field, value)
+
+        writes = []
+        initial = fake_board(slot=4, loaded=15184, limits=(8.0, 28.0), rl=PAIR)
+        initial.config = Config(**vars(initial.config))
+        replacement = fake_board(slot=4, loaded=15184, limits=(8.0, 28.0), rl=PAIR, uptime=10,
+                                 brake=(20.0, True), brake_armed=True)
+        result = self.provision(initial, (None,) * 6, replacement, brake=(20.0, True))
+        self.assertEqual(writes, [("brake_resistance", 20.0), ("enable_brake_resistor", True)])
+        self.assertEqual((result["brake_resistance_ohm"], result["brake_enabled"], result["brake_armed"]),
+                         (20.0, True, True))
+        self.assertEqual(result["negative_current_a"], REGEN_DEFAULT)
+        initial.rehab.set_network_slot.assert_called_once_with(4)
+        initial.save_configuration.assert_called_once_with()
+        initial.clear_errors.assert_not_called()
+
+    def test_brake_resistance_write_rejection_does_not_enable_brake(self):
+        class Config(SimpleNamespace):
+            def __setattr__(self, field, value):
+                if field != "brake_resistance":
+                    super().__setattr__(field, value)
+
+        initial = fake_board()
+        initial.config = Config(**vars(initial.config))
+        with self.assertRaisesRegex(RuntimeError, "制动电阻阻值与 RAM 回读不一致"):
+            self.provision(initial, (None,) * 6, brake=(20.0, True))
+        self.assertFalse(initial.config.enable_brake_resistor)
+        initial.save_configuration.assert_not_called()
+
+    def test_brake_restores_both_values_on_save_rejection(self):
+        initial = fake_board(loaded=15184, brake=(2.0, False), save_result=False)
+        with self.assertRaisesRegex(RuntimeError, "RAM 临时改动已撤回"):
+            self.provision(initial, (None,) * 6, brake=(20.0, True))
+        self.assertEqual((initial.config.brake_resistance, initial.config.enable_brake_resistor), (2.0, False))
+        initial.save_configuration.assert_called_once_with()
+
+    def test_brake_requires_matching_boot_readback(self):
+        for returned in ((2.0, True), (20.0, False)):
+            with self.subTest(returned=returned):
+                initial = fake_board(loaded=15184)
+                replacement = fake_board(loaded=15184, uptime=10, brake=returned)
+                with self.assertRaisesRegex(RuntimeError, "重启后的制动电阻配置"):
+                    self.provision(initial, (None,) * 6, replacement, brake=(20.0, True))
 
     def test_regen_only_saves_and_verifies_readback_in_usb_only_mode(self):
         initial = fake_board(slot=6, loaded=15184, rl=PAIR, limits=(8.0, 28.0))

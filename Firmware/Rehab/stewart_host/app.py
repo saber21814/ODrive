@@ -8,6 +8,8 @@ import time
 import tkinter as tk
 from tkinter import ttk
 
+from fault_history import FaultHistory, show_fault_history
+from fault_readback import USB_FAULT_TIMEOUT
 from native_faults import CLEAR_COMMAND_TIMEOUT
 from open_loop_panel import OpenLoopPanel
 from provision_panel import ProvisionDialog
@@ -49,6 +51,7 @@ class DesktopApp:
 
         self.motion = motion
         self.root, self.args = root, args
+        self.fault_history = FaultHistory(Path(args.boards).parent / "故障记录")
         self.platform_path = args.platform or motion.DEFAULT_CONFIG
         self.config = motion.load_config(self.platform_path)
         self.last_tick = time.monotonic()
@@ -128,6 +131,9 @@ class DesktopApp:
                                                command=lambda: self.open_provisioning(network=True))
         self.network_setup_button.grid(row=0, column=3, rowspan=2, padx=(10, 0))
         self.network_setup_button.grid_remove()
+        self.fault_history_button = ttk.Button(header, text="故障记录",
+                                               command=lambda: show_fault_history(self.root, self.fault_history))
+        self.fault_history_button.grid(row=0, column=4, rowspan=2, padx=(10, 0))
 
         main = self.motion_panel = ttk.Frame(self.root, style="Workspace.TFrame", padding=(18, 12, 18, 8))
         main.columnconfigure(0, weight=1)
@@ -150,9 +156,11 @@ class DesktopApp:
         else:
             self.network_setup_button.grid_remove()
         if self.view.get() in OPEN_VIEWS:
+            self.fault_history_button.grid()
             self.motion_panel.pack_forget()
             self.open_tabs.pack(fill="both", expand=True)
         else:
+            self.fault_history_button.grid_remove()
             self.open_tabs.pack_forget()
             self.motion_panel.pack(fill="both", expand=True)
 
@@ -307,7 +315,9 @@ class DesktopApp:
             if view in OPEN_VIEWS:
                 from open_loop_link import OpenLoopLink
 
-                link = OpenLoopLink(self.args.boards, ethernet=view == ETHERNET_VIEW)
+                link = OpenLoopLink(self.args.boards, ethernet=view == ETHERNET_VIEW,
+                                    fault_history=self.fault_history,
+                                    firmware_repo=self.open_panel.settings.get("firmware_repo"))
                 if self.single_panel.serial and not link.select_single(self.single_panel.serial):
                     self.single_panel.serial = ""
             else:
@@ -480,6 +490,8 @@ class DesktopApp:
         self.stop_button.configure(text="停止单杆" if view in OPEN_VIEWS and single_stop else "全组停止")
         configuring = self.provisioning is not None or self.closing or self.sample.get("busy")
         self.network_setup_button.state(("disabled",) if configuring else ("!disabled",))
+        self.fault_history_button.configure(text="故障记录 · 保存失败" if self.fault_history.error else "故障记录")
+        self.fault_history_button.state(("disabled",) if configuring else ("!disabled",))
         self.stop_button.state(["!disabled"] if self.link is not None or view == SIM_VIEW else ["disabled"])
 
     def _button_ready(self, mode):
@@ -594,22 +606,30 @@ class DesktopApp:
             self.camera.close()
         self.stop()
         active = self.link
+        retiring = self.retiring_thread
         if active is not None:
             # An in-flight native clear has its own subprocess deadline. Keep
             # the host alive for it to finish or kill and reap the child.
-            clearing = self.active_view in OPEN_VIEWS and active.snapshot().get("clearing")
+            open_state = active.snapshot() if self.active_view in OPEN_VIEWS else {}
             active.close()
-            deadline = time.monotonic() + 1.5 + (CLEAR_COMMAND_TIMEOUT if clearing else 0)
+            retiring = active.thread
+        else:
+            open_state = {}
 
+        if retiring is not None and retiring.is_alive():
+            wait_for_io = max(CLEAR_COMMAND_TIMEOUT if open_state.get("clearing") else 0,
+                              USB_FAULT_TIMEOUT if open_state.get("diagnosing") else 0)
+            deadline = time.monotonic() + 1.5 + wait_for_io
             def finish():
-                thread = active.thread
-                if thread is None or not thread.is_alive() or time.monotonic() >= deadline:
+                if not retiring.is_alive() or time.monotonic() >= deadline:
+                    self.fault_history.close()
                     self.root.destroy()
                 else:
                     self.root.after(20, finish)
 
             finish()
         else:
+            self.fault_history.close()
             self.root.destroy()
 
 

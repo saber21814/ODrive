@@ -160,7 +160,7 @@ class OpenLoopPanel(ttk.Frame):
             return
         targets, duration = self.preview
         try:
-            if not self.app.link.run(targets, duration):
+            if not self.app.link.run(targets, duration, action=self.preset.get(), direction=self.direction.get()):
                 raise ValueError("六路状态刚刚改变，请核对连接")
         except (OSError, ValueError, RuntimeError) as error:
             self.app.notice.set(str(error))

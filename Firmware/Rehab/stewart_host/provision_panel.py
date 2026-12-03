@@ -39,6 +39,9 @@ class ProvisionDialog(tk.Toplevel):
         self.write_undervoltage = tk.BooleanVar(value=False)
         self.write_overvoltage = tk.BooleanVar(value=False)
         self.write_negative_current = tk.BooleanVar(value=False)
+        self.write_brake = tk.BooleanVar(value=False)
+        self.brake_enabled = tk.BooleanVar(value=False)
+        self.brake_resistance = tk.StringVar()
         self.undervoltage = tk.StringVar()
         self.overvoltage = tk.StringVar()
         self.negative_current = tk.StringVar(value=REGEN_CURRENT_PRESET)
@@ -52,7 +55,7 @@ class ProvisionDialog(tk.Toplevel):
         self.note = tk.StringVar(value="逐块接 USB。可仅使用 USB 供电。")
         self._layout()
         for var in (self.write_rl, self.write_network, self.write_undervoltage, self.write_overvoltage,
-                    self.write_negative_current, self.slot):
+                    self.write_negative_current, self.write_brake, self.slot):
             var.trace_add("write", self._change_fields)
         self._change_fields()
         self.grab_set()
@@ -93,7 +96,7 @@ class ProvisionDialog(tk.Toplevel):
         self.slot_picker.grid(row=4, column=1, sticky="w")
         ttk.Label(container, textvariable=self.target_ip).grid(row=4, column=2, columnspan=2, sticky="e")
 
-        bus = ttk.LabelFrame(container, text="母线保护阈值", padding=9)
+        bus = ttk.LabelFrame(container, text="母线保护", padding=9)
         bus.grid(row=5, column=0, columnspan=4, sticky="ew", pady=(14, 0))
         ttk.Label(bus, textvariable=self.bus_status, justify="left").grid(
             row=0, column=0, columnspan=5, sticky="w", pady=(0, 6))
@@ -114,6 +117,16 @@ class ProvisionDialog(tk.Toplevel):
         self.regen_toggle.pack(side="left")
         self.regen_entry = ttk.Entry(regen, width=8, textvariable=self.negative_current)
         self.regen_entry.pack(side="left", padx=(5, 0))
+
+        brake = ttk.Frame(bus)
+        brake.grid(row=3, column=0, columnspan=5, sticky="w", pady=(6, 0))
+        self.brake_toggle = ttk.Checkbutton(brake, text="写入制动电阻配置", variable=self.write_brake)
+        self.brake_toggle.pack(side="left")
+        ttk.Label(brake, text="阻值 (Ω)").pack(side="left", padx=(12, 0))
+        self.brake_entry = ttk.Entry(brake, width=8, textvariable=self.brake_resistance)
+        self.brake_entry.pack(side="left", padx=(5, 12))
+        self.brake_enable = ttk.Checkbutton(brake, text="启用制动电阻", variable=self.brake_enabled)
+        self.brake_enable.pack(side="left")
 
         states = ttk.LabelFrame(container, text="验证状态", padding=9)
         states.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(14, 8))
@@ -156,7 +169,8 @@ class ProvisionDialog(tk.Toplevel):
         write_uv = self.write_undervoltage.get()
         write_ov = self.write_overvoltage.get()
         write_regen = self.write_negative_current.get()
-        options = self.write_rl.get() or self.write_network.get() or write_uv or write_ov or write_regen
+        write_brake = self.write_brake.get()
+        options = self.write_rl.get() or self.write_network.get() or write_uv or write_ov or write_regen or write_brake
         for widget, enabled in (
                 (self.scan_button, idle), (self.picker, idle), (self.read_button, idle and bool(self.serial.get())),
                 (self.rl_toggle, have_board), (self.net_toggle, have_board),
@@ -165,6 +179,8 @@ class ProvisionDialog(tk.Toplevel):
                 (self.uv_toggle, have_board), (self.ov_toggle, have_board),
                 (self.uv_entry, have_board and write_uv), (self.ov_entry, have_board and write_ov),
                 (self.regen_toggle, have_board), (self.regen_entry, have_board and write_regen),
+                (self.brake_toggle, have_board), (self.brake_entry, have_board and write_brake),
+                (self.brake_enable, have_board and write_brake),
                 (self.bus_preset, have_board),
                 (self.save_button, board_idle and options),
                 (self.adopt_button, board_idle),
@@ -217,6 +233,9 @@ class ProvisionDialog(tk.Toplevel):
         self.write_undervoltage.set(False)
         self.write_overvoltage.set(False)
         self.write_negative_current.set(False)
+        self.write_brake.set(False)
+        self.brake_enabled.set(False)
+        self.brake_resistance.set("")
         self.undervoltage.set("")
         self.overvoltage.set("")
         self.negative_current.set(REGEN_CURRENT_PRESET)
@@ -287,11 +306,17 @@ class ProvisionDialog(tk.Toplevel):
                          f"板内 R {board['resistance_ohm']:.9g} Ω / L {board['inductance_mh']:.9g} mH · "
                          f"方向 {board['direction']} · 预校准 {pre_calibrated} · 校准状态 {calibrated}")
         uv, ov = board["undervoltage_v"], board["overvoltage_v"]
+        brake_state = "启用" if board["brake_enabled"] else "关闭"
+        brake_armed = "就绪" if board["brake_armed"] else "未就绪"
+        brake_resistance = board["brake_resistance_ohm"]
         self.bus_status.set(f"板端母线读数 {board['voltage']:.2f} V · 板内欠压 {uv:.9g} V · 板内过压 {ov:.9g} V\n"
-                            f"板内母线回生电流下限 {board['negative_current_a']:g} A")
+                            f"板内母线回生电流下限 {board['negative_current_a']:g} A\n"
+                            f"板内制动电阻 {brake_resistance:.9g} Ω · {brake_state} · 制动回路 {brake_armed}")
         if update_threshold_inputs:
             self.undervoltage.set(format(uv, ".9g"))
             self.overvoltage.set(format(ov, ".9g"))
+            self.brake_resistance.set(format(brake_resistance, ".9g"))
+            self.brake_enabled.set(board["brake_enabled"])
         self.storage.set("已加载 NVM" if board["config_loaded"] else "NVM 未加载")
         if not board["slot"]:
             self.phy.set("通道未启用")
@@ -364,6 +389,7 @@ class ProvisionDialog(tk.Toplevel):
         resistance = inductance = None
         undervoltage = overvoltage = None
         negative_current = None
+        brake_resistance = brake_enabled = None
         summary = []
         try:
             if self.write_network.get():
@@ -396,6 +422,15 @@ class ProvisionDialog(tk.Toplevel):
                 if not math.isfinite(negative_current) or negative_current > 0:
                     raise ValueError("母线回生电流下限须为有限的非正数，单位 A")
                 summary.append(f"母线回生电流下限 {self.board['negative_current_a']:g} A → {negative_current:g} A")
+            if self.write_brake.get():
+                brake_resistance = float(self.brake_resistance.get())
+                if not math.isfinite(brake_resistance) or brake_resistance <= 0:
+                    raise ValueError("制动电阻阻值须为有限正数，单位 Ω")
+                brake_enabled = self.brake_enabled.get()
+                old_state = "启用" if self.board["brake_enabled"] else "关闭"
+                new_state = "启用" if brake_enabled else "关闭"
+                summary.append(f"制动电阻 {self.board['brake_resistance_ohm']:.9g} Ω、{old_state} → "
+                               f"{brake_resistance:.9g} Ω、{new_state}")
         except (ValueError, KeyError, TypeError) as error:
             self.note.set(f"无法写入 · {error}")
             return
@@ -403,6 +438,8 @@ class ProvisionDialog(tk.Toplevel):
             return
         if negative_current is not None:
             summary.append("请确认供电与母线可吸收回生能量。多板共用母线时按总回生量核对。")
+        if brake_enabled:
+            summary.append("请确认目标板的制动端子已接好电阻，且填写的阻值与实物一致。")
         description = "\n".join((f"板卡 {serial}", *summary, "",
                                   "将保存当前整份板载配置到 NVM 并重启。重启后核对同一序列号的读回值。"))
         if not messagebox.askyesno("确认写入并保存", description, parent=self):
@@ -416,7 +453,8 @@ class ProvisionDialog(tk.Toplevel):
             return save_usb_board(serial, settings.get("firmware_repo"), slot=slot,
                                   resistance_ohm=resistance, inductance_mh=inductance,
                                   undervoltage_v=undervoltage, overvoltage_v=overvoltage,
-                                  negative_current_a=negative_current)
+                                  negative_current_a=negative_current, brake_resistance_ohm=brake_resistance,
+                                  brake_enabled=brake_enabled)
 
         def complete(board):
             self._show_board(board, update_threshold_inputs=True)
@@ -435,8 +473,8 @@ class ProvisionDialog(tk.Toplevel):
         def failed():
             self.board = None
             self.storage.set("保存结果未确认")
-            self.current.set("请重新读取板卡，核对实际通道、R/L 和母线阈值。")
-            self.bus_status.set("待重新读取母线阈值")
+            self.current.set("请重新读取板卡，核对实际通道、R/L 和母线保护参数。")
+            self.bus_status.set("待重新读取母线保护参数")
 
         self._run(action, complete, "正在写入，等待 USB 重启和同序列号回读…", failed)
 

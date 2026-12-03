@@ -2,6 +2,7 @@
 
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from contextlib import ExitStack
+from datetime import datetime
 from enum import IntEnum
 import math
 import re
@@ -9,7 +10,10 @@ import secrets
 import struct
 import threading
 import time
+from uuid import uuid4
 
+from fault_history import rod_reason
+from fault_readback import read_tcp_fault, read_usb_faults
 from platform_link import Board, clock_ms, read_boards
 from rh_transport import Command, CommandRejected, EthernetClient, ProtocolError, RhSession, board_address
 from usb_link import DIAGNOSTICS, SCAN_PERIOD, UsbClient, UsbDirectory, usb_drivers
@@ -156,12 +160,14 @@ class OpenChannel:
         self.updated = self.synced = self.retry_at = 0.0
         self.offset_ms = None
         self.view = self._unavailable("未连接" if board.serial else "待登记")
+        self.last_status = None
 
     def _unavailable(self, fault):
         return dict(slot=self.board.slot, serial=self.board.serial, connected=False, transport_detail="",
                     port=self.client.endpoint if self.client.transport == "网口" else "",
                     eligible=False, armed=None, quiescent=False, axis_state=None, fault=fault, phase=0,
-                    epoch=0, started_tick=None, target_rad=None, travelled_rad=None, outcome=0)
+                    epoch=0, tick=None, platform_fault=None, started_tick=None,
+                    target_rad=None, travelled_rad=None, outcome=0)
 
     def poll(self, reconnect, deadline):
         if not self.board.serial or (reconnect and now_s() < self.retry_at):
@@ -190,11 +196,13 @@ class OpenChannel:
                     self.offset_ms = (tick - clock_ms((before + after) / 2)) & 0xFFFFFFFF
                     self.synced = after
                 row = self._unavailable(f"0x{faults:08X}" if faults else "")
-                row.update(phase=phase, epoch=epoch, started_tick=started, axis_state=state, outcome=outcome,
+                row.update(phase=phase, epoch=epoch, tick=tick, platform_fault=faults,
+                           started_tick=started, axis_state=state, outcome=outcome,
                            armed=bool(flags & 1), eligible=bool(flags & 2), quiescent=bool(flags & 4),
                            target_rad=target, travelled_rad=travelled)
             row.update(connected=True, transport_detail=self.client.detail, port=self.client.endpoint)
             self.updated, self.view = after, row
+            self.last_status = row
         except IO_ERRORS as exc:
             self.offset_ms = None
             self.view = self._unavailable(str(exc))
@@ -219,11 +227,15 @@ class OpenChannel:
 
 
 class GroupFault(RuntimeError):
-    pass
+    def __init__(self, stage, problems=(), *, operator=False):
+        self.stage, self.problems, self.operator = stage, problems, operator
+        details = [f"{'通道 ' + str(slot) if slot else '未登记单杆'} · {detail}" for slot, detail in problems]
+        super().__init__(" · ".join((stage, *details)))
 
 
 class OpenLoopLink:
-    def __init__(self, boards_path, *, drivers=usb_drivers, ethernet=False, address_for=board_address):
+    def __init__(self, boards_path, *, drivers=usb_drivers, ethernet=False, address_for=board_address,
+                 fault_history=None, firmware_repo=None):
         self.boards = read_boards(boards_path)
         self.ethernet = ethernet
         self.directory = None if ethernet else UsbDirectory(drivers)
@@ -253,6 +265,10 @@ class OpenLoopLink:
         self.state = "offline"
         self.stop_confirmed = True
         self.unknown_stop = None
+        self.deferred_fault = None
+        self.fault_history, self.firmware_repo = fault_history, firmware_repo
+        self.job_context = {}
+        self.diagnosing = False
         self._publish("尚未连接")
 
     def start(self):
@@ -339,11 +355,11 @@ class OpenLoopLink:
             return None
         return self._queue(rows, duration_ms, serial)
 
-    def run(self, rows, duration_ms):
+    def run(self, rows, duration_ms, *, action="", direction=""):
         rows = self._validate(rows, 6, duration_ms, "六路")
-        return self._queue(rows, duration_ms, "") is not None
+        return self._queue(rows, duration_ms, "", action=action, direction=direction) is not None
 
-    def _queue(self, rows, duration_ms, serial):
+    def _queue(self, rows, duration_ms, serial, *, action="", direction=""):
         with self.lock:
             ready = (self.view["single_ready"] and self.wanted_single == serial) if serial else self.view["ready"]
             if not ready or self.view["busy"] or self.cancel.is_set() or self.shutdown.is_set():
@@ -352,6 +368,9 @@ class OpenLoopLink:
             self.run_serial = serial
             self.job_active = True
             self.pending = rows, duration_ms
+            self.job_context = {"action": action or ("单杆调试" if serial else "六路联动"),
+                                "direction": direction or (("正向" if rows[0][0] > 0 else "反向") if serial else ""),
+                                "started_at": datetime.now().astimezone().isoformat(timespec="milliseconds")}
             self.single_result = None
             self.clear_notice = ""
             self.view.update(single_clear_ready=False, clear_notice="", ready=False, single_ready=False, busy=True, run_serial=serial, job_id=self.job_id,
@@ -394,7 +413,7 @@ class OpenLoopLink:
             if clear_done is not None:
                 self.clearing = False
                 self.clear_notice = clear_done
-            busy = self.job_active or self.clearing or not self.stop_confirmed
+            busy = self.job_active or self.clearing or self.diagnosing or not self.stop_confirmed
             available = (not busy and self.state != "offline"
                          and not self.cancel.is_set() and not self.shutdown.is_set())
             selected = self.single if self.single and self.single.board.serial == self.wanted_single else None
@@ -402,7 +421,7 @@ class OpenLoopLink:
             if self.pending is not None:
                 reason = "等待启动确认"
             self.view = dict(state=state, ready=available and self._ready(self.channels),
-                             reason=reason, stop_confirmed=self.stop_confirmed, busy=busy,
+                             reason=reason, stop_confirmed=self.stop_confirmed, busy=busy, diagnosing=self.diagnosing,
                              single=selected.view.copy() if selected else None,
                              single_ready=bool(available and selected and self._ready((selected,))),
                              single_clear_ready=bool(available and selected and selected.is_still(now_s() - SYNC_MAX_AGE)),
@@ -426,8 +445,8 @@ class OpenLoopLink:
         for future in pending:
             future.cancel()
         if pending and not problems:
-            channel = min((futures[future] for future in pending), key=lambda item: item.board.slot)
-            problems.append((channel.board.slot, f"{channel.client.transport}应答超时"))
+            problems.extend((futures[future].board.slot, f"{futures[future].client.transport}应答超时")
+                            for future in pending)
         return sorted(problems)
 
     def _broadcast(self, command, values, deadline, *, early=True):
@@ -440,9 +459,7 @@ class OpenLoopLink:
     @staticmethod
     def _require(problems, stage):
         if problems:
-            slot, detail = problems[0]
-            target = f"通道 {slot}" if slot else "未登记单杆"
-            raise GroupFault(f"{stage} · {target} · {detail}")
+            raise GroupFault(stage, problems)
 
     def _confirm_stop(self, epoch, channels):
         since = now_s()
@@ -456,6 +473,112 @@ class OpenLoopLink:
             time.sleep(0.015)
         self.unknown_stop = (since, channels)
         return False
+
+    def _new_fault_event(self, fault, rows, duration_ms, channels):
+        problems = dict(fault.problems)
+        command_fields = ("target_rad", "velocity_rad_s", "acceleration_rad_s2", "current_a", "ramp_s")
+        rods = []
+        for channel, command in zip(channels, rows):
+            slot = channel.board.slot
+            row = channel.view.copy()
+            same_run = row["epoch"] == self.job_epoch or self.job_epoch is None
+            details = {"before_stop": row}
+            if not row["connected"] and channel.last_status is not None:
+                details["last_connected_status"] = channel.last_status.copy()
+            rods.append(dict(slot=slot, serial=channel.board.serial,
+                             role="first_reported" if slot in problems else "participant",
+                             reason=problems.get(slot, ""),
+                             command=dict(zip(command_fields, command)),
+                             travelled_rad=row["travelled_rad"] if same_run else None,
+                             faults={"platform": row["platform_fault"]} if same_run else {},
+                             details=details))
+        return dict(id=uuid4().hex, timestamp=datetime.now().astimezone().isoformat(timespec="milliseconds"),
+                    kind="single" if self.run_serial else "group", transport="TCP" if self.ethernet else "USB",
+                    batch=self.job_epoch, duration_ms=duration_ms, reason=str(fault), stage=fault.stage,
+                    stop_confirmed=False, rods=rods, **self.job_context)
+
+    def _record_fault(self, event, channels, *, confirmed):
+        event["stop_confirmed"] = confirmed
+        after = now_s()
+        candidates = {}
+        for channel, rod in zip(channels, event["rods"]):
+            row = channel.view.copy()
+            still = channel.is_still(after - SYNC_MAX_AGE)
+            same_batch = event["batch"] is None or row["epoch"] == event["batch"]
+            rod["details"]["after_stop"] = row
+            rod["stop_confirmed"] = still
+            if still and same_batch:
+                rod["travelled_rad"] = row["travelled_rad"]
+                before_bits = rod["faults"].get("platform") or 0
+                rod["faults"]["platform"] = before_bits | (row["platform_fault"] or 0)
+            if rod["role"] != "first_reported":
+                if not still:
+                    rod["role"] = "stop_unconfirmed"
+                elif same_batch and event["batch"] is not None and row["outcome"] == 2:
+                    rod["role"] = "group_stopped"
+                else:
+                    rod["role"] = "participant"
+            if rod["role"] == "first_reported" or (same_batch and row["outcome"] in (3, 4, 5, 6)):
+                if confirmed and still and same_batch and row["tick"] is not None:
+                    candidates[channel] = (rod, row["tick"], channel.updated)
+                else:
+                    rod["details"]["readback_error"] = "未确认同一批次的板卡已停稳或连接已中断"
+        # Persist the observed fault even if the diagnostic RPC or board is lost.
+        self.fault_history.submit(event)
+        if not confirmed and event["batch"] is not None:
+            self.deferred_fault = event, channels
+        if not candidates or self.shutdown.is_set():
+            return
+        self.diagnosing = True
+        self._publish("正在回读已停机板卡的故障详情")
+        try:
+            self._read_fault_details(candidates)
+            self.fault_history.submit(event)
+        finally:
+            self.diagnosing = False
+
+    def _read_fault_details(self, candidates):
+        if self.ethernet:
+            deadline = now_s() + BACKGROUND_TIMEOUT
+            futures = {channel: self.workers[channel].submit(read_tcp_fault, channel.client, deadline)
+                       for channel in candidates}
+            done, _ = wait(futures.values(), timeout=max(0.0, deadline - now_s()))
+            responses = {}
+            for channel, future in futures.items():
+                try:
+                    if future not in done:
+                        future.cancel()
+                        raise TimeoutError("网口故障详情读回超时")
+                    responses[channel.board.serial] = future.result()
+                except (OSError, RuntimeError, ValueError) as error:
+                    responses[channel.board.serial] = {"error": str(error)}
+        else:
+            try:
+                responses = read_usb_faults(tuple(ch.board.serial for ch in candidates), self.firmware_repo)
+            except (OSError, RuntimeError, ValueError) as error:
+                responses = {ch.board.serial: {"error": str(error)} for ch in candidates}
+        for channel, (rod, tick, observed_at) in candidates.items():
+            response = responses.get(channel.board.serial) or {"error": "板卡未返回详细诊断"}
+            if "error" in response:
+                rod["details"]["readback_error"] = response["error"]
+                continue
+            if not self.ethernet:
+                uptime = response["details"].get("uptime_ms")
+                elapsed = int((now_s() - observed_at + SYNC_MAX_AGE) * 1000)
+                if uptime is None or ((uptime - tick) & 0xFFFFFFFF) > elapsed:
+                    rod["details"]["readback_error"] = "USB 回读无法关联到同一次板卡上电"
+                    continue
+            rod["details"].pop("readback_error", None)
+            rod["details"]["readback"] = response
+            codes = {k: v for k, v in response["faults"].items() if v is not None}
+            codes["platform"] = codes.get("platform", 0) | (rod["faults"].get("platform") or 0)
+            rod["faults"].update(codes)
+
+    @staticmethod
+    def _fault_summary(event, reason):
+        labels = [f"{'杆 ' + str(rod['slot']) if rod['slot'] else rod['serial']} · {rod_reason(rod)}"
+                  for rod in event["rods"] if rod["role"] == "first_reported"]
+        return " · ".join((reason, *labels))
 
     def _run_clear(self, serial, action):
         channel = self.single
@@ -491,7 +614,15 @@ class OpenLoopLink:
             return "启动已取消"
         if not self._ready(channels):
             self.state = "fault"
-            return f"{label}板卡状态或时钟校准已变化"
+            reason = f"{label}板卡状态或时钟校准已变化"
+            if self.fault_history is not None:
+                problems = [(ch.board.slot, ch.view["fault"] or "板卡未就绪")
+                            for ch in channels if not ch.can_start(now_s())]
+                event = self._new_fault_event(GroupFault(reason, problems), rows, duration_ms, channels)
+                confirmed = all(ch.is_still(now_s() - SYNC_MAX_AGE) for ch in channels)
+                self._record_fault(event, channels, confirmed=confirmed)
+                return self._fault_summary(event, reason)
+            return reason
         epoch = self.job_epoch = secrets.randbelow(0xFFFFFFFF) + 1
         group = [(ch, EPOCH.pack(epoch)) for ch in channels]
         self.state = "preparing"
@@ -500,7 +631,7 @@ class OpenLoopLink:
             prep = [(ch, PREPARE.pack(epoch, *row, duration_ms)) for ch, row in zip(channels, rows)]
             self._require(self._broadcast(OpenCommand.PREPARE, prep, now_s() + 0.075), "准备失败")
             if self.cancel.is_set():
-                raise GroupFault("启动已取消")
+                raise GroupFault("启动已取消", operator=True)
             due = now_s() + START_LEAD
             schedule = [(ch, START_AT.pack(epoch, (clock_ms(due) + ch.offset_ms) & 0xFFFFFFFF))
                         for ch in channels]
@@ -510,10 +641,15 @@ class OpenLoopLink:
             self._monitor(epoch, group, due, duration_ms)
         except GroupFault as exc:
             why = str(exc)
+            event = (self._new_fault_event(exc, rows, duration_ms, channels)
+                     if self.fault_history is not None else None)
             self.state = "stopping"
             self._publish(f"{why} · 正在确认{label}停止")
             self.stop_confirmed = self._confirm_stop(epoch, channels)
             self.state = "stopped" if self.cancel.is_set() and self.stop_confirmed else "fault"
+            if event is not None and (not exc.operator or not self.stop_confirmed):
+                self._record_fault(event, channels, confirmed=self.stop_confirmed)
+                why = self._fault_summary(event, why)
             return f"{why} · {'已停止' if self.stop_confirmed else '停止未确认'}"
         self.state = "complete"
         return f"{label}电角指令已完成"
@@ -547,16 +683,17 @@ class OpenLoopLink:
             self._require(self._broadcast(OpenCommand.HEARTBEAT, recipients, beat_deadline), "组心跳失败")
             first_heartbeat = False
             self._require(self._poll(channels, False, deadline), "状态回读失败")
-            active = []
+            active, problems = [], []
             for channel, payload in group:
                 row = channel.view
                 if row["epoch"] != epoch or row["fault"]:
-                    self._require([(channel.board.slot, row["fault"] or "运行批次不符")], "运行故障")
-                if row["phase"] in (OpenPhase.SCHEDULED, OpenPhase.ACTIVE):
+                    problems.append((channel.board.slot, row["fault"] or "运行批次不符"))
+                elif row["phase"] in (OpenPhase.SCHEDULED, OpenPhase.ACTIVE):
                     active.append((channel, payload))
                 elif (row["phase"] != OpenPhase.COMPLETE or row["outcome"] != COMPLETE
                       or not channel.is_still(now)):
-                    self._require([(channel.board.slot, "板端提前结束或停机未确认")], "运行故障")
+                    problems.append((channel.board.slot, "板端提前结束或停机未确认"))
+            self._require(problems, "运行故障")
             if not active:
                 return
             recipients = active
@@ -568,7 +705,7 @@ class OpenLoopLink:
             self._publish("运行中" if self.state == "running" else "等待计划启动")
             next_beat = deadline
             self.cancel.wait(max(0.0, next_beat - now_s()))
-        raise GroupFault("操作员请求停止")
+        raise GroupFault("操作员请求停止", operator=True)
 
     def _update_single(self, serial, executor):
         if self.single is not None:
@@ -626,6 +763,11 @@ class OpenLoopLink:
                                 self.stop_confirmed = True
                                 self.unknown_stop = None
                                 reason = "此前停机未确认 · 已读回参与板卡待机和 PWM 关闭"
+                                if self.deferred_fault is not None:
+                                    event, failed_channels = self.deferred_fault
+                                    self.deferred_fault = None
+                                    self._record_fault(event, failed_channels, confirmed=True)
+                                    reason = self._fault_summary(event, reason)
                     self._publish(reason, finish_job=pending is not None, clear_done=clear_done)
                     self.wake.wait(0.100)
         finally:
