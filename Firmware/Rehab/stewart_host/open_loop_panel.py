@@ -9,7 +9,7 @@ from pathlib import Path
 import struct
 import tempfile
 import tkinter as tk
-from tkinter import filedialog, ttk
+from tkinter import filedialog, messagebox, ttk
 
 from open_loop_link import MAX_MOVE_MS, MAX_MOVE_RAD, MAX_MOVE_SPEED
 from platform_link import read_boards
@@ -243,8 +243,19 @@ class OpenLoopPanel(ttk.Frame):
             self.app.notice.set("" if accepted else "六路状态已变化，确认待机后再设为起点")
 
     def return_home(self):
-        if not self.app.closing and self.app.link is not None:
-            accepted = self.app.link.return_home()
+        link = self.app.link
+        if self.app.closing or link is None:
+            return
+        sample = link.snapshot()
+        if not sample.get("ready") or not sample.get("home_marked") or not sample.get("home_steps"):
+            self.app.notice.set("当前无法返回起点，请核对六路就绪状态和起点记录")
+            return
+        if sample.get("home_faulted") and not messagebox.askyesno(
+                "故障后返回起点", "请在现场确认故障停机后平台没有滑移。确认后按记录返回起点？",
+                default=messagebox.NO, parent=self.winfo_toplevel()):
+            return
+        if not self.app.closing and self.app.link is link:
+            accepted = link.return_home()
             self.app.notice.set("" if accepted else "当前无法返回起点，请核对六路就绪状态和起点记录")
 
     def paint(self, sample):

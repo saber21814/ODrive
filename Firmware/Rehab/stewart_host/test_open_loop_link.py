@@ -40,6 +40,8 @@ class BoardModel:
         self.no_ack = None
         self.entered = []
         self.prepares = []
+        self.stop_fraction = 0.0
+        self.fault_cleared = False
 
     def _refresh(self, now):
         if self.phase == OpenPhase.SCHEDULED and (now - self.due) & 0xFFFFFFFF < 0x80000000:
@@ -76,12 +78,13 @@ class BoardModel:
             return WORD.pack(6)
         elif command == OpenCommand.STATUS:
             armed = self.phase == OpenPhase.ACTIVE
-            ready = self.phase in (OpenPhase.IDLE, OpenPhase.COMPLETE, OpenPhase.STOPPED)
-            faulted = self.phase == OpenPhase.FAULT
-            flags = int(armed) | (2 if ready else 0) | (4 if ready or faulted else 0)
+            quiescent = self.phase in (OpenPhase.IDLE, OpenPhase.COMPLETE, OpenPhase.STOPPED, OpenPhase.FAULT)
+            faulted = self.phase == OpenPhase.FAULT and not self.fault_cleared
+            flags = int(armed) | (2 if quiescent and not faulted else 0) | (4 if quiescent else 0)
             body = STATUS.pack(1, now, self.epoch, self.phase, self.started, 9 if armed else 1,
                                flags, int(faulted), self.outcome, self.target, self.travelled)
         elif command == OpenCommand.PREPARE:
+            self.fault_cleared = False
             self.epoch, *self.prepared = PREPARE.unpack(payload)
             self.prepares.append((self.epoch, tuple(self.prepared), self.phase))
             self.target = self.prepared[0]
@@ -100,6 +103,8 @@ class BoardModel:
             elif command == OpenCommand.HEARTBEAT:
                 self.last_heartbeat = time.perf_counter()
             elif self.phase in (OpenPhase.PREPARED, OpenPhase.SCHEDULED, OpenPhase.ACTIVE):
+                if self.phase == OpenPhase.ACTIVE:
+                    self.travelled = self.target * self.stop_fraction
                 self.phase, self.outcome = OpenPhase.STOPPED, 2
         else:
             raise AssertionError(f"Unexpected command {command}")
@@ -406,6 +411,66 @@ class UsbOpenLoopTest(unittest.TestCase):
         self.assertTrue(all(row["axis_state"] == 1 and not row["armed"] for row in snapshot["boards"]))
         self.until(group, lambda view: view["ready"])
         self.assertEqual(sum(data[2:] == ("write", OpenCommand.START_AT) for data in self.events), 6)
+
+    def test_usb_can_return_mixed_partial_completed_and_zero_targets(self):
+        for board in self.devices:
+            board.motion_time = 1
+        self.devices[0].motion_time = 0.01
+        self.devices[1].stop_fraction = 0.4
+        self.devices[3].stop_fraction = 0.2
+        group = self.link()
+        self.assertTrue(group.mark_home())
+        self.assertTrue(group.run(DEFAULT_ROWS, 3000))
+        self.until(group, lambda view: view["state"] == "running" and view["boards"][0]["outcome"] == 1)
+        group.stop()
+        stopped = self.until(group, lambda view: view["state"] == "stopped" and view["ready"])
+        self.assertTrue(stopped["home_marked"] and stopped["stop_confirmed"])
+        self.assertEqual(stopped["home_steps"], 1)
+        self.assertEqual([len(board.prepares) for board in self.devices], [1] * 6)
+        for board in self.devices:
+            board.motion_time = 0.1
+        self.assertTrue(group.return_home())
+        self.until(group, lambda view: view["ready"] and view["home_steps"] == 0)
+        returned = [board.prepared for board in self.devices]
+        self.assertEqual([row[0] for row in returned], [-25, 5, 0, -5, 0, 0])
+        self.assertTrue(all(returned[index][:5] == [0] * 5 for index in (2, 4, 5)))
+        for index in (0, 1, 3):
+            row, original = returned[index], DEFAULT_ROWS[index]
+            self.assertEqual(row[3:5], list(original[3:5]))
+            self.assertLessEqual(abs(row[1]), abs(original[1]))
+            self.assertLessEqual(row[2], original[2])
+            self.assertAlmostEqual(abs(row[1] / row[0]), abs(returned[0][1] / returned[0][0]), places=6)
+            self.assertAlmostEqual(row[2] / abs(row[0]), returned[0][2] / abs(returned[0][0]), places=6)
+
+    def test_usb_fault_clear_preserves_partial_session_origin(self):
+        for board in self.devices:
+            board.motion_time = 1
+        first = self.devices[0]
+        serial = "000000000001"
+        group = self.link()
+        self.assertTrue(group.select_single(serial))
+        self.assertTrue(group.mark_home())
+        self.assertTrue(group.run(DEFAULT_ROWS, 3000))
+        self.until(group, lambda view: view["state"] == "running")
+        first.travelled, first.outcome, first.phase = 5, 6, OpenPhase.FAULT
+        stopped = self.until(group, lambda view: view["state"] == "fault" and not view["busy"])
+        self.assertTrue(stopped["home_marked"] and stopped["stop_confirmed"])
+        self.assertTrue(stopped["single_clear_ready"])
+        self.assertFalse(group.return_home())
+
+        def clear(selected):
+            self.assertEqual(selected, serial)
+            first.fault_cleared = True
+            return "cleared"
+
+        self.assertTrue(group.clear_single(serial, clear))
+        ready = self.until(group, lambda view: view["ready"])
+        self.assertEqual(ready["home_steps"], 1)
+        self.assertEqual([len(board.prepares) for board in self.devices], [1] * 6)
+        first.motion_time = 0.1
+        self.assertTrue(group.return_home())
+        self.until(group, lambda view: view["ready"] and view["home_steps"] == 0)
+        self.assertEqual([board.prepared[0] for board in self.devices], [-5, 0, 0, 0, 0, 0])
 
     def test_only_one_registered_board_is_enough_for_single_motion(self):
         self.ports[:] = self.ports[1:2]

@@ -276,6 +276,8 @@ class OpenLoopLink:
         self.diagnosing = False
         self.home_boundary = None
         self.home_moves = []
+        self.home_interrupted = None
+        self.home_faulted = False
         self.home_notice = "在平台处于实际起点时，点击「设为起点」"
         self.returning = False
         self._publish("尚未连接")
@@ -370,7 +372,7 @@ class OpenLoopLink:
 
     @staticmethod
     def _motion_boundary(boards):
-        if any(not row["connected"] or row["tick"] is None or row["fault"]
+        if any(not row["connected"] or row["tick"] is None
                or row["axis_state"] != IDLE or row["armed"] is not False or not row["quiescent"]
                or row["phase"] not in QUIESCENT_PHASES for row in boards):
             return None
@@ -380,6 +382,8 @@ class OpenLoopLink:
         if self.home_boundary is not None:
             self.home_boundary = None
             self.home_moves.clear()
+            self.home_interrupted = None
+            self.home_faulted = False
             self.home_notice = message
 
     def _refresh_home(self, boards):
@@ -402,8 +406,9 @@ class OpenLoopLink:
                 return False
             self.home_boundary = boundary
             self.home_moves.clear()
+            self.home_faulted = False
             self.home_notice = "已设本次会话起点"
-            self.view.update(home_marked=True, home_steps=0, home_notice=self.home_notice)
+            self.view.update(home_marked=True, home_steps=0, home_notice=self.home_notice, home_faulted=False)
         self.wake.set()
         return True
 
@@ -475,8 +480,12 @@ class OpenLoopLink:
             available = (not busy and self.state != "offline"
                          and not self.cancel.is_set() and not self.shutdown.is_set())
             boards = [channel.view.copy() for channel in self.channels]
-            if not self.job_active:
+            if not self.job_active and self.home_interrupted is None:
                 self._refresh_home(boards)
+            home_notice = self.home_notice
+            if self.home_boundary is not None and self.home_interrupted is None and any(row["fault"] for row in boards):
+                self.home_faulted = True
+                home_notice = "起点已保留，待清故障"
             selected = self.single if self.single and self.single.board.serial == self.wanted_single else None
             state = "preparing" if self.pending is not None else self.state
             if self.pending is not None:
@@ -490,7 +499,7 @@ class OpenLoopLink:
                              run_serial=self.run_serial, job_id=self.job_id, single_result=self.single_result,
                              boards=boards, returning=self.returning,
                              home_marked=self.home_boundary is not None, home_steps=len(self.home_moves),
-                             home_notice=self.home_notice)
+                             home_notice=home_notice, home_faulted=self.home_faulted)
 
     def _parallel(self, call, arguments, deadline, *, early=True):
         futures = {self.workers[ch].submit(call, ch, *args, deadline): ch for ch, args in arguments}
@@ -671,6 +680,7 @@ class OpenLoopLink:
 
     def _run_job(self, rows, duration_ms, channels, label):
         self.job_epoch = None
+        self.job_may_move = False
         self._poll(channels, True)
         if not self.run_serial:
             with self.lock:
@@ -723,14 +733,87 @@ class OpenLoopLink:
         self.state = "complete"
         return f"{label}电角指令已完成"
 
-    def _finish_home_move(self, rows, duration_ms):
+    @classmethod
+    def _rescale_home_move(cls, rows, distances):
+        peak = max(map(abs, distances))
+        if not peak:
+            return None
+        active = [(distance, abs(distance) / peak, row) for distance, row in zip(distances, rows) if distance]
+        speed = min(abs(row[1]) / weight for _, weight, row in active)
+        accel = min(row[2] / weight for _, weight, row in active)
+        targets = []
+        seconds = 0.0
+        for distance, row in zip(distances, rows):
+            if not distance:
+                targets.append((0.0,) * 5)
+                continue
+            weight = abs(distance) / peak
+            velocity = math.copysign(min(abs(row[1]), speed * weight), distance)
+            acceleration = min(row[2], accel * weight)
+            target = PREPARE.unpack(PREPARE.pack(1, distance, velocity, acceleration, *row[3:], 1))[1:-1]
+            d, v, a = abs(target[0]), abs(target[1]), target[2]
+            if not d or not v or not a:
+                raise ValueError("回退量超出板端数值精度")
+            ramp_distance = v * v / (2 * a)
+            motion = math.sqrt(2 * d / a) if d <= ramp_distance else v / a + (d - ramp_distance) / v
+            seconds = max(seconds, motion, target[4])
+            targets.append(target)
+        if seconds + 0.3 > MAX_MOVE_MS / 1000:
+            raise ValueError("回退预计超出板端运行时限")
+        duration = min(MAX_MOVE_MS, math.ceil((seconds + 1) * 1000))
+        return cls._validate(targets, len(rows), duration, "返回起点"), duration
+
+    def _settle_home_interruption(self, rows, undo, epoch, may_move):
+        boards = [channel.view for channel in self.channels]
+        actual = self._motion_boundary(boards)
+        if actual is None or any(
+                old[0] != new[0] or ((new[2] - old[2]) & 0xFFFFFFFF) >= 0x80000000
+                or (new[1] != epoch if may_move else new[1] not in (old[1], epoch))
+                for old, new in zip(self.home_boundary, actual)):
+            self._forget_home("无法核对同一连接和运动批次的停机数据，请确认实际位置后重设起点")
+            return
+        progress = []
+        for board, (target, *_) in zip(boards, rows):
+            travelled = board["travelled_rad"] if may_move else 0.0
+            completed = may_move and board["phase"] == OpenPhase.COMPLETE
+            if (travelled is None or not math.isfinite(travelled)
+                    or (travelled and (not target or (travelled > 0) != (target > 0)))
+                    or (may_move and (board["phase"] == OpenPhase.IDLE or board["target_rad"] != target))
+                    or (completed and (board["outcome"] != COMPLETE or abs(travelled) < abs(target)))):
+                self._forget_home("板端累计电角无法核对，请确认实际位置后重设起点")
+                return
+            progress.append(math.copysign(min(abs(travelled), abs(target)), target))
+        # During return, the transmitted target is the negative of the saved offset.
+        distances = [delta - row[0] if undo else delta for row, delta in zip(rows, progress)]
+        try:
+            remaining = self._rescale_home_move(rows, distances)
+        except (ValueError, OverflowError, struct.error, ZeroDivisionError) as error:
+            self._forget_home(f"无法生成回退动作 · {error} · 请确认实际位置后重设起点")
+            return
+        if undo:
+            self.home_moves.pop()
+        if remaining is not None:
+            self.home_moves.append(remaining)
+        self.home_boundary = actual
+        self.home_notice = "停机数据已核对，可按剩余电角指令返回" if self.home_moves else "起点已保留，没有待回退的动作"
+
+    def _finish_home_move(self, rows, duration_ms, *, undo=False):
         with self.lock:
             if self.home_boundary is None:
                 return
             if self.state != "complete":
-                self._forget_home("动作中断，请核对实际位置后重新设为起点")
+                self.home_faulted |= self.state == "fault"
+                interruption = (rows, undo, self.job_epoch, self.job_may_move)
+                if self.stop_confirmed:
+                    self._settle_home_interruption(*interruption)
+                else:
+                    self.home_interrupted = interruption
+                    self.home_notice = "等待六路停机读回，暂不能返回起点"
                 return
-            self.home_moves.append((rows, duration_ms))
+            if undo:
+                self.home_moves.pop()
+            else:
+                self.home_moves.append((rows, duration_ms))
             self.home_boundary = self._motion_boundary([ch.view for ch in self.channels])
             self.home_notice = "可按电角指令原路返回"
 
@@ -740,13 +823,11 @@ class OpenLoopLink:
             reverse = tuple((-angle, -velocity, acceleration, current, ramp)
                             for angle, velocity, acceleration, current, ramp in rows)
             reason = self._run_job(reverse, duration_ms, self.channels, "返回起点")
-            with self.lock:
-                if self.state != "complete":
-                    self._forget_home("返回中断，请核对实际位置后重新设为起点")
-                    return reason
-                self.home_moves.pop()
-                self.home_boundary = self._motion_boundary([ch.view for ch in self.channels])
+            self._finish_home_move(reverse, duration_ms, undo=True)
+            if self.state != "complete":
+                return reason
         with self.lock:
+            self.home_faulted = False
             self.home_notice = "已完成本次会话的反向电角指令，请核对实际位置"
             return self.home_notice
 
@@ -776,6 +857,7 @@ class OpenLoopLink:
             beat_deadline = min(deadline, due - FIRST_HEARTBEAT_RESERVE) if first_heartbeat else deadline
             if first_heartbeat and now >= beat_deadline:
                 raise GroupFault("已超过首个组心跳发送窗口")
+            self.job_may_move = True
             self._require(self._broadcast(OpenCommand.HEARTBEAT, recipients, beat_deadline), "组心跳失败")
             first_heartbeat = False
             self._require(self._poll(channels, False, deadline), "状态回读失败")
@@ -863,6 +945,10 @@ class OpenLoopLink:
                             if all(ch.is_still(since) for ch in participants):
                                 self.stop_confirmed = True
                                 self.unknown_stop = None
+                                with self.lock:
+                                    if self.home_interrupted is not None:
+                                        interruption, self.home_interrupted = self.home_interrupted, None
+                                        self._settle_home_interruption(*interruption)
                                 reason = "此前停机未确认 · 已读回参与板卡待机和 PWM 关闭"
                                 if self.deferred_fault is not None:
                                     event, failed_channels = self.deferred_fault

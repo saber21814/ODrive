@@ -35,7 +35,7 @@ class NetworkBoard(BoardModel):
             self.events.append((time.perf_counter(), self.slot, "write", command))
             if self.phase != OpenPhase.FAULT:
                 return WORD.pack(10)
-            self.phase, self.outcome = OpenPhase.IDLE, 0
+            self.system_fault, self.fault_cleared = 0, True
             return WORD.pack(0)
         if command == BENCH_STATUS_COMMAND:
             self.events.append((time.perf_counter(), self.slot, "write", command))
@@ -225,7 +225,7 @@ class TcpOpenLoopTest(unittest.TestCase):
         self.assertEqual(len(self.writes(OpenCommand.START_AT)), 12)
         self.assertEqual(self.boards[2].entered, [])
 
-    def test_stop_during_session_return_cancels_the_remaining_moves(self):
+    def test_stop_during_session_return_can_resume_only_remaining_moves(self):
         link = self.start()
         self.until(link, lambda view: view["ready"])
         self.assertTrue(link.mark_home())
@@ -234,16 +234,69 @@ class TcpOpenLoopTest(unittest.TestCase):
             self.until(link, lambda view: view["ready"] and view["home_steps"] == count)
         for board in self.boards:
             board.motion_time = 1
+            board.stop_fraction = 0.5
         self.assertTrue(link.return_home())
         self.until(link, lambda view: view["state"] == "running" and view["returning"])
         link.stop()
         stopped = self.until(link, lambda view: view["ready"] and view["state"] == "stopped")
         self.assertTrue(stopped["stop_confirmed"])
-        self.assertFalse(stopped["home_marked"])
-        self.assertEqual(stopped["home_steps"], 0)
-        self.assertFalse(link.return_home())
+        self.assertTrue(stopped["home_marked"])
+        self.assertEqual(stopped["home_steps"], 2)
         self.assertEqual(len(self.writes(OpenCommand.START_AT)), 18)
         self.assertEqual(set(self.writes(OpenCommand.STOP)), set(range(1, 7)))
+        for board in self.boards:
+            board.motion_time = 0.1
+        self.assertTrue(link.return_home())
+        self.until(link, lambda view: view["ready"] and view["home_steps"] == 0)
+        self.assertEqual(len(self.writes(OpenCommand.START_AT)), 30)
+        for board, row in zip(self.boards, DEFAULT_ROWS):
+            self.assertEqual([move[1][0] for move in board.prepares],
+                             [row[0], row[0], -row[0], -row[0] / 2, -row[0]])
+
+    def test_tcp_fault_clear_keeps_partial_path_but_does_not_auto_start(self):
+        for board in self.boards:
+            board.motion_time = 1
+            board.stop_fraction = 0.4
+        faulted = self.boards[1]
+        serial = "000000000002"
+        link = self.start()
+        self.until(link, lambda view: view["ready"])
+        self.assertTrue(link.select_single(serial))
+        self.assertTrue(link.mark_home())
+        self.assertTrue(link.run(DEFAULT_ROWS, 3000))
+        self.until(link, lambda view: view["state"] == "running")
+        faulted.travelled, faulted.outcome, faulted.phase = -3, 6, OpenPhase.FAULT
+        stopped = self.until(link, lambda view: view["state"] == "fault" and not view["busy"])
+        self.assertTrue(stopped["home_marked"] and stopped["stop_confirmed"])
+        self.assertTrue(stopped["single_clear_ready"])
+        self.assertFalse(link.return_home())
+        self.assertTrue(link.clear_single(serial))
+        ready = self.until(link, lambda view: view["ready"])
+        self.assertEqual(ready["home_steps"], 1)
+        self.assertEqual(len(self.writes(OpenCommand.START_AT)), 6)
+        for board in self.boards:
+            board.motion_time = 0.1
+        self.assertTrue(link.return_home())
+        self.until(link, lambda view: view["ready"] and view["home_steps"] == 0)
+        self.assertEqual([board.prepared[0] for board in self.boards], [-10, 3, 0, -10, -10, -10])
+
+    def test_tcp_wrong_batch_after_stop_invalidates_partial_path(self):
+        for board in self.boards:
+            board.motion_time = 1
+            board.stop_fraction = 0.5
+        link = self.start()
+        self.until(link, lambda view: view["ready"])
+        self.assertTrue(link.mark_home())
+        self.assertTrue(link.run(DEFAULT_ROWS, 3000))
+        self.until(link, lambda view: view["state"] == "running")
+        board = self.boards[0]
+        board.epoch ^= 1
+        board.phase, board.outcome = OpenPhase.STOPPED, 2
+        stopped = self.until(link, lambda view: view["state"] == "fault" and not view["busy"])
+        self.assertTrue(stopped["stop_confirmed"])
+        self.assertFalse(stopped["home_marked"])
+        self.assertFalse(link.return_home())
+        self.assertEqual(len(self.writes(OpenCommand.START_AT)), 6)
 
     def test_idle_reconnect_does_not_revalidate_the_session_origin(self):
         link = self.start()
