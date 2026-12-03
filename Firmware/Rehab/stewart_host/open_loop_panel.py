@@ -6,25 +6,50 @@ from datetime import datetime
 import json
 import math
 from pathlib import Path
+import struct
 import tempfile
 import tkinter as tk
 from tkinter import filedialog, ttk
 
+from open_loop_link import MAX_MOVE_MS, MAX_MOVE_RAD, MAX_MOVE_SPEED
 from platform_link import read_boards
 from rh_transport import board_address
 
 
 PRESETS = {"Z 升降": 2, "横滚": 3, "俯仰": 4, "X 平移": 0, "Y 平移": 1, "偏航": 5}
 STEPS = (25, 50, 80)
+DEFAULT_SPEED = 20.0
+GROUP_ACCELERATION = 10.0
+WIRE_ROD = struct.Struct("<5f")
+WIRE_FLOAT = struct.Struct("<f")
 ACTIVE = {"preparing", "scheduled", "running", "stopping"}
 STATES = {"idle": "待机", "preparing": "准备中", "scheduled": "等待同步启动", "running": "运行中",
           "stopping": "正在停止", "complete": "电角目标完成", "stopped": "已停止",
           "fault": "故障", "offline": "未连接"}
 
 
-def make_profile(config, settings, preset, direction, amplitude):
-    if amplitude not in STEPS or direction not in (-1, 1):
-        raise ValueError("请选择有效方向与 25、50 或 80 rad 测试档")
+def group_timing(targets):
+    seconds, peak = 0.0, 0.0
+    for distance, speed, acceleration, _, ramp in targets:
+        if not distance:
+            continue
+        distance, speed = abs(distance), abs(speed)
+        ramp_distance = speed**2 / (2 * acceleration)
+        if distance <= ramp_distance:
+            motion = math.sqrt(2 * distance / acceleration)
+            rod_peak = acceleration * motion
+        else:
+            motion = speed / acceleration + (distance - ramp_distance) / speed
+            rod_peak = speed
+        seconds, peak = max(seconds, motion, ramp), max(peak, rod_peak)
+    return seconds, peak
+
+
+def make_profile(config, settings, preset, direction, amplitude, speed=DEFAULT_SPEED):
+    if preset not in PRESETS or direction not in (-1, 1):
+        raise ValueError("请选择有效的平台方向与正反向")
+    amplitude = parse_setting(amplitude, "最大单杆电角", MAX_MOVE_RAD, "rad")
+    speed = parse_setting(speed, "最大单杆速度", MAX_MOVE_SPEED, "rad/s")
     rows = settings["boards"]
     if any(not row["serial"] for row in rows):
         raise ValueError("请补齐六路板卡序列号")
@@ -63,12 +88,30 @@ def make_profile(config, settings, preset, direction, amplitude):
             targets.append((0.0,) * 5)
             continue
         signed = direction * row["extend_sign"] * weight
-        targets.append((amplitude * signed, 20.0 * signed, 10.0 * abs(weight), current, ramp))
-    # Scale every nonzero channel by its leg ratio to preserve the timing of the
-    # normalized native acceleration/constant-speed profile.
-    seconds = math.sqrt(2 * amplitude / 10) if amplitude <= 20 else 2 + (amplitude - 20) / 20
-    duration_ms = math.ceil(1000 * (max(seconds, *(ramp for _, ramp in electrical)) + 1))
+        try:
+            target = WIRE_ROD.unpack(WIRE_ROD.pack(
+                amplitude * signed, speed * signed, GROUP_ACCELERATION * abs(weight), current, ramp))
+            current_ramp, = WIRE_FLOAT.unpack(WIRE_FLOAT.pack(target[3] / target[4]))
+        except (OverflowError, ZeroDivisionError, struct.error):
+            raise ValueError("六路开环参数超出板端数值范围") from None
+        if not all(math.isfinite(value) and value != 0 for value in (*target, current_ramp)):
+            raise ValueError("六路开环参数超出板端数值范围")
+        targets.append(target)
+    seconds, _ = group_timing(targets)
+    if seconds + 0.3 > MAX_MOVE_MS / 1000:
+        raise ValueError(f"预计运行时间超过板端 {MAX_MOVE_MS / 1000:g} 秒时限，请提高速度或减小电角度")
+    duration_ms = min(MAX_MOVE_MS, math.ceil(1000 * (seconds + 1)))
     return targets, duration_ms
+
+
+def parse_setting(value, label, maximum, unit):
+    try:
+        number = float(value)
+        if 0 < number <= maximum:
+            return number
+    except (TypeError, ValueError, OverflowError):
+        pass
+    raise ValueError(f"{label}须大于 0 且不超过 {maximum} {unit}")
 
 
 def save_settings(path, settings):
@@ -97,6 +140,8 @@ class OpenLoopPanel(ttk.Frame):
         self.preset = tk.StringVar(value="Z 升降")
         self.direction = tk.StringVar(value="正向")
         self.amplitude = tk.StringVar(value="25")
+        self.speed = tk.StringVar(value=f"{DEFAULT_SPEED:g}")
+        self.timing = tk.StringVar()
         self.message = tk.StringVar()
         self.observation = tk.StringVar()
         self.action = ttk.Frame(self, style="Panel.TFrame", padding=16)
@@ -107,14 +152,24 @@ class OpenLoopPanel(ttk.Frame):
             ("最大单杆电角 rad", self.amplitude, tuple(map(str, STEPS))),
         )):
             ttk.Label(self.action, text=label, style="Text.TLabel").grid(row=1, column=column, sticky="w", pady=(14, 4))
-            ttk.Combobox(self.action, textvariable=var, values=choices, width=14, state="readonly").grid(
+            field = ttk.Combobox(self.action, textvariable=var, values=choices, width=14,
+                                 state="normal" if var is self.amplitude else "readonly")
+            field.grid(
                 row=2, column=column, sticky="w", padx=(0, 12))
+            if var is self.amplitude:
+                self.amplitude_field = field
+        ttk.Label(self.action, text="最大单杆速度 rad/s", style="Text.TLabel").grid(
+            row=1, column=3, sticky="w", pady=(14, 4))
+        self.speed_field = ttk.Entry(self.action, textvariable=self.speed, width=14)
+        self.speed_field.grid(row=2, column=3, sticky="w", padx=(0, 12))
         self.start_button = ttk.Button(self.action, text="启动本组", style="Start.TButton", command=self.start)
-        self.start_button.grid(row=2, column=3, padx=(2, 8))
+        self.start_button.grid(row=2, column=4, padx=(2, 8))
         self.settings_button = ttk.Button(self.action, text="板卡登记与参数", command=self.edit_settings)
-        self.settings_button.grid(row=2, column=4)
+        self.settings_button.grid(row=2, column=5)
         ttk.Label(self.action, textvariable=self.message, style="Caption.TLabel", wraplength=850).grid(
             row=3, column=0, columnspan=6, sticky="w", pady=(13, 0))
+        ttk.Label(self.action, textvariable=self.timing, style="Caption.TLabel").grid(
+            row=4, column=0, columnspan=6, sticky="w", pady=(4, 0))
         panel = ttk.Frame(self, style="Panel.TFrame", padding=12)
         panel.pack(fill="x", pady=(14, 0))
         cols = ("slot", "serial", "link", "preview", "target", "actual", "axis", "pwm", "fault")
@@ -134,7 +189,7 @@ class OpenLoopPanel(ttk.Frame):
         self.export_button = ttk.Button(trail, text="导出本次 CSV", command=self.export)
         self.export_button.grid(row=0, column=2)
         ttk.Label(self, textvariable=app.notice, style="Footer.TLabel", wraplength=900).pack(anchor="w", pady=(10, 0))
-        for var in (self.preset, self.direction, self.amplitude):
+        for var in (self.preset, self.direction, self.amplitude, self.speed):
             var.trace_add("write", lambda *_: self.update_preview())
         self.preview, self.preview_error = None, ""
 
@@ -150,10 +205,14 @@ class OpenLoopPanel(ttk.Frame):
     def update_preview(self):
         try:
             self.preview = make_profile(self.app.config, self.settings, self.preset.get(),
-                                        1 if self.direction.get() == "正向" else -1, int(self.amplitude.get()))
+                                        1 if self.direction.get() == "正向" else -1,
+                                        self.amplitude.get(), self.speed.get())
             self.preview_error = ""
+            seconds, peak = group_timing(self.preview[0])
+            self.timing.set(f"预计运行 {seconds:.2f} s · 最大预计电角速度 {peak:.2f} rad/s")
         except (ValueError, KeyError, TypeError) as error:
             self.preview, self.preview_error = None, str(error)
+            self.timing.set("")
 
     def start(self):
         if self.app.closing or self.app.link is None or self.preview is None:
@@ -200,6 +259,9 @@ class OpenLoopPanel(ttk.Frame):
                 or (self.record["sample"] and self.record["sample"].get("state") in ACTIVE)):
             self.record["sample"] = sample
         self.start_button.state(["!disabled"] if sample.get("ready") and self.preview and not self.app.closing else ["disabled"])
+        input_state = "disabled" if sample.get("busy") or self.app.closing else "!disabled"
+        self.amplitude_field.state([input_state])
+        self.speed_field.state([input_state])
         self.settings_button.state(["disabled"] if sample.get("busy") or self.app.closing else ["!disabled"])
         self.export_button.state(["!disabled"] if self.record and self.record["sample"] else ["disabled"])
 

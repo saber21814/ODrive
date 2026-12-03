@@ -14,7 +14,7 @@ import zlib
 from fault_history import FaultHistory
 from open_loop_link import STATUS, OpenCommand, OpenLoopLink, OpenPhase
 from rh_transport import Command, HEADER, IDENTITY, WORD
-from test_open_loop_link import BoardModel, DEFAULT_ROWS
+from test_open_loop_link import BoardModel, DEFAULT_ROWS, custom_lift_profile
 from usb_provision import BENCH_STATUS, BENCH_STATUS_COMMAND, BOARD_V13
 
 
@@ -196,6 +196,20 @@ class TcpOpenLoopTest(unittest.TestCase):
         started = [board.entered[0] for board in self.boards if board.entered]
         self.assertEqual(len(started), 5)
         self.assertLessEqual(max(started) - min(started), 8)
+
+    def test_custom_group_profile_can_be_stopped_over_tcp(self):
+        for board in self.boards:
+            board.motion_time = 1
+        link = self.start()
+        self.until(link, lambda v: v["ready"])
+        rows, duration = custom_lift_profile()
+        self.assertTrue(link.run(rows, duration))
+        self.until(link, lambda v: v["state"] == "running")
+        self.assertEqual([board.prepared for board in self.boards], [list((*row, duration)) for row in rows])
+        link.stop()
+        stopped = self.until(link, lambda v: v["state"] == "stopped")
+        self.assertTrue(stopped["stop_confirmed"])
+        self.assertEqual(set(self.writes(OpenCommand.STOP)), set(range(1, 7)))
 
     def test_tcp_heartbeat_allows_measured_round_trip_for_heartbeat_and_status(self):
         self.register((2,))

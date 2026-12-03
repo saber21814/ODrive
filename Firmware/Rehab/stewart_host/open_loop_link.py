@@ -57,6 +57,8 @@ FIRST_HEARTBEAT_RESERVE = 0.035
 MAX_RTT = 0.030
 SYNC_MAX_AGE = 0.250
 MAX_MOVE_MS = 1_350_000
+MAX_MOVE_RAD = 6000
+MAX_MOVE_SPEED = 450
 BACKGROUND_TIMEOUT = 0.080
 IO_ERRORS = (OSError, ProtocolError, CommandRejected)
 QUIESCENT_PHASES = (OpenPhase.IDLE, OpenPhase.COMPLETE, OpenPhase.STOPPED, OpenPhase.FAULT)
@@ -295,7 +297,7 @@ class OpenLoopLink:
             rows = tuple(tuple(map(float, row)) for row in rows)
             if len(rows) != count or type(duration_ms) is not int or not 0 < duration_ms <= MAX_MOVE_MS:
                 raise ValueError
-            if any(len(row) != 5 or abs(row[0]) > 6000 or abs(row[1]) > 450 for row in rows):
+            if any(len(row) != 5 or abs(row[0]) > MAX_MOVE_RAD or abs(row[1]) > MAX_MOVE_SPEED for row in rows):
                 raise ValueError
             # Validate the actual float32 values consumed by the board.
             rows = tuple(PREPARE.unpack(PREPARE.pack(1, *row, duration_ms))[1:-1] for row in rows)
@@ -306,7 +308,7 @@ class OpenLoopLink:
                     raise ValueError
                 if angle:
                     if not (math.copysign(1, angle) == math.copysign(1, velocity)
-                            and 0 < abs(velocity) <= 450 and abs(angle) <= 6000
+                            and 0 < abs(velocity) <= MAX_MOVE_SPEED and abs(angle) <= MAX_MOVE_RAD
                             and acceleration > 0 and current > 0 and ramp > 0):
                         raise ValueError
                 elif any((velocity, acceleration, current, ramp)):

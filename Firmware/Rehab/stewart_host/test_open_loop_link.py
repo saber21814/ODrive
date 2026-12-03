@@ -8,6 +8,7 @@ import unittest
 import zlib
 
 from open_loop_link import EPOCH, PREPARE, START_AT, STATUS, OpenCommand, OpenLoopLink, OpenPhase
+from open_loop_panel import make_profile
 from platform_link import clock_ms
 from rh_transport import Command, HEADER, HELLO_REPLY, IDENTITY, WORD
 from usb_link import DIAGNOSTICS, ODRIVE_USB_ID, USB_WRITE_TIMEOUT
@@ -15,6 +16,12 @@ from usb_link import DIAGNOSTICS, ODRIVE_USB_ID, USB_WRITE_TIMEOUT
 
 DEFAULT_ROWS = [(25, 20, 10, 1, 1), (-12.5, -10, 5, 1, 1), (0, 0, 0, 0, 0),
                 (25, 20, 10, 1, 1), (25, 20, 10, 1, 1), (25, 20, 10, 1, 1)]
+
+
+def custom_lift_profile():
+    boards = [dict(serial=f"{slot:012X}", extend_sign=(-1)**slot, current_a=1, ramp_s=1)
+              for slot in range(1, 7)]
+    return make_profile({"calibration": {}}, {"boards": boards}, "Z 升降", 1, "5000", "200")
 
 
 class BoardModel:
@@ -74,7 +81,8 @@ class BoardModel:
             body = STATUS.pack(1, now, self.epoch, self.phase, self.started, 9 if armed else 1,
                                flags, int(faulted), self.outcome, self.target, self.travelled)
         elif command == OpenCommand.PREPARE:
-            self.epoch, self.target, *params = PREPARE.unpack(payload)
+            self.epoch, *self.prepared = PREPARE.unpack(payload)
+            self.target = self.prepared[0]
             self.phase, self.outcome, self.started, self.travelled = OpenPhase.PREPARED, 0, 0, 0.0
         elif command == OpenCommand.START_AT:
             epoch, self.due = START_AT.unpack(payload)
@@ -336,8 +344,10 @@ class UsbOpenLoopTest(unittest.TestCase):
         for model in self.devices:
             model.motion_time = 1
         group = self.link()
-        self.assertTrue(group.run(DEFAULT_ROWS, 3000))
+        rows, duration = custom_lift_profile()
+        self.assertTrue(group.run(rows, duration))
         self.until(group, lambda view: view["state"] == "running")
+        self.assertEqual([board.prepared for board in self.devices], [list((*row, duration)) for row in rows])
         group.stop()
         snapshot = self.until(group, lambda view: view["state"] == "stopped")
         self.assertTrue(snapshot["stop_confirmed"])
