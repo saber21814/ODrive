@@ -39,6 +39,7 @@ class BoardModel:
         self.motion_time = 0.080 + slot * 0.010
         self.no_ack = None
         self.entered = []
+        self.prepares = []
 
     def _refresh(self, now):
         if self.phase == OpenPhase.SCHEDULED and (now - self.due) & 0xFFFFFFFF < 0x80000000:
@@ -82,6 +83,7 @@ class BoardModel:
                                flags, int(faulted), self.outcome, self.target, self.travelled)
         elif command == OpenCommand.PREPARE:
             self.epoch, *self.prepared = PREPARE.unpack(payload)
+            self.prepares.append((self.epoch, tuple(self.prepared), self.phase))
             self.target = self.prepared[0]
             self.phase, self.outcome, self.started, self.travelled = OpenPhase.PREPARED, 0, 0, 0.0
         elif command == OpenCommand.START_AT:
@@ -281,6 +283,56 @@ class UsbOpenLoopTest(unittest.TestCase):
         normalized = [record[0] for model in self.devices if (record := model.entered)]
         self.assertEqual(len(normalized), 5)
         self.assertLessEqual(max(normalized) - min(normalized), 8)
+
+    def test_session_origin_waits_for_all_boards_then_reverses_each_completed_profile(self):
+        self.devices[-1].unplugged = True
+        group = self.link(ready=False)
+        self.assertFalse(group.mark_home())
+        self.devices[-1].unplugged = False
+        self.until(group, lambda view: view["ready"])
+        self.assertFalse(group.return_home())
+        self.assertTrue(group.mark_home())
+        self.assertTrue(group.snapshot()["home_marked"])
+        self.assertFalse(group.return_home())
+
+        second_rows, second_duration = custom_lift_profile()
+        for count, (rows, duration) in enumerate(((DEFAULT_ROWS, 3000), (second_rows, second_duration)), 1):
+            self.assertTrue(group.run(rows, duration))
+            finished = self.until(group, lambda view: view["ready"] and view["home_steps"] == count)
+            self.assertEqual(finished["state"], "complete")
+
+        self.assertTrue(group.return_home())
+        self.assertFalse(group.mark_home())
+        finished = self.until(group, lambda view: view["ready"] and view["home_steps"] == 0)
+        self.assertTrue(finished["home_marked"] and finished["returning"] and finished["stop_confirmed"])
+        self.assertFalse(group.return_home())
+        batch_epochs = set()
+        for board, first, second in zip(self.devices, DEFAULT_ROWS, second_rows):
+            first_reverse = (-first[0], -first[1], *first[2:], 3000)
+            second_reverse = (-second[0], -second[1], *second[2:], second_duration)
+            self.assertEqual([p for _, p, _ in board.prepares],
+                             [(*first, 3000), (*second, second_duration), second_reverse, first_reverse])
+            self.assertTrue(all(phase == OpenPhase.COMPLETE for _, _, phase in board.prepares[1:]))
+            batch_epochs.add(tuple(epoch for epoch, _, _ in board.prepares))
+        epochs, = batch_epochs
+        self.assertEqual(len(set(epochs)), 4)
+        self.assertEqual(len(self.devices[2].entered), 2)
+
+    def test_marking_again_discards_history_and_single_move_invalidates_origin(self):
+        group = self.link()
+        self.assertTrue(group.mark_home())
+        self.assertTrue(group.run(DEFAULT_ROWS, 3000))
+        self.until(group, lambda view: view["ready"] and view["home_steps"] == 1)
+        self.assertTrue(group.mark_home())
+        self.assertEqual(group.snapshot()["home_steps"], 0)
+        self.assertFalse(group.return_home())
+        serial = "000000000001"
+        self.assertTrue(group.select_single(serial))
+        self.until(group, lambda view: view["single_ready"])
+        self.assertIsNotNone(group.run_single(serial, DEFAULT_ROWS[0], 3000))
+        finished = self.until(group, lambda view: view["single_ready"] and view["state"] == "complete")
+        self.assertFalse(finished["home_marked"])
+        self.assertFalse(group.return_home())
 
     def test_lost_prepare_ack_never_schedules_group(self):
         self.devices[-1].no_ack = OpenCommand.PREPARE

@@ -143,6 +143,7 @@ class OpenLoopPanel(ttk.Frame):
         self.speed = tk.StringVar(value=f"{DEFAULT_SPEED:g}")
         self.timing = tk.StringVar()
         self.message = tk.StringVar()
+        self.home_status = tk.StringVar(value="尚未设定本次会话起点")
         self.observation = tk.StringVar()
         self.action = ttk.Frame(self, style="Panel.TFrame", padding=16)
         self.action.pack(fill="x")
@@ -170,6 +171,13 @@ class OpenLoopPanel(ttk.Frame):
             row=3, column=0, columnspan=6, sticky="w", pady=(13, 0))
         ttk.Label(self.action, textvariable=self.timing, style="Caption.TLabel").grid(
             row=4, column=0, columnspan=6, sticky="w", pady=(4, 0))
+        home = ttk.Frame(self.action, style="Panel.TFrame")
+        home.grid(row=5, column=0, columnspan=6, sticky="w", pady=(10, 0))
+        self.mark_home_button = ttk.Button(home, text="设为起点", command=self.mark_home, state="disabled")
+        self.mark_home_button.pack(side="left", padx=(0, 8))
+        self.return_home_button = ttk.Button(home, text="返回起点", command=self.return_home, state="disabled")
+        self.return_home_button.pack(side="left", padx=(0, 12))
+        ttk.Label(home, textvariable=self.home_status, style="Caption.TLabel", wraplength=620).pack(side="left")
         panel = ttk.Frame(self, style="Panel.TFrame", padding=12)
         panel.pack(fill="x", pady=(14, 0))
         cols = ("slot", "serial", "link", "preview", "target", "actual", "axis", "pwm", "fault")
@@ -229,8 +237,21 @@ class OpenLoopPanel(ttk.Frame):
         self.record = dict(started=datetime.now().isoformat(timespec="seconds"), preset=self.preset.get(),
                            direction=self.direction.get(), goals=targets, sample=None)
 
+    def mark_home(self):
+        if not self.app.closing and self.app.link is not None:
+            accepted = self.app.link.mark_home()
+            self.app.notice.set("" if accepted else "六路状态已变化，确认待机后再设为起点")
+
+    def return_home(self):
+        if not self.app.closing and self.app.link is not None:
+            accepted = self.app.link.return_home()
+            self.app.notice.set("" if accepted else "当前无法返回起点，请核对六路就绪状态和起点记录")
+
     def paint(self, sample):
         single_run = bool(sample.get("run_serial"))
+        returning = bool(sample.get("returning"))
+        home_steps = sample.get("home_steps", 0)
+        home_marked = bool(sample.get("home_marked"))
         state = sample.get("state", "offline") if not single_run else "idle"
         rows = {row["slot"]: row for row in sample.get("boards", ())}
         registered = sum(bool(row.get("serial")) for row in rows.values())
@@ -254,11 +275,18 @@ class OpenLoopPanel(ttk.Frame):
             self.table.item(str(slot), values=(slot, row.get("serial") or configured or "—", link,
                 text_number(proposed), text_number(row.get("target_rad")), text_number(row.get("travelled_rad")),
                 row.get("axis_state") if row.get("axis_state") is not None else "—", armed, row.get("fault") or "—"))
-        if not single_run and self.record and (
+        if not single_run and not returning and self.record and (
                 state in ACTIVE or (state in ("complete", "stopped", "fault") and self.record["sample"] is None)
                 or (self.record["sample"] and self.record["sample"].get("state") in ACTIVE)):
             self.record["sample"] = sample
-        self.start_button.state(["!disabled"] if sample.get("ready") and self.preview and not self.app.closing else ["disabled"])
+        ready = sample.get("ready") and not sample.get("busy") and not self.app.closing
+        self.start_button.state(["!disabled"] if ready and self.preview else ["disabled"])
+        self.mark_home_button.state(["!disabled"] if ready else ["disabled"])
+        self.return_home_button.state(["!disabled"] if ready and home_marked and home_steps else ["disabled"])
+        home_detail = sample.get("home_notice") or ("本次会话起点已设定" if home_marked else "尚未设定本次会话起点")
+        if home_marked and home_steps:
+            home_detail += f" · 待撤回 {home_steps} 段"
+        self.home_status.set(home_detail)
         input_state = "disabled" if sample.get("busy") or self.app.closing else "!disabled"
         self.amplitude_field.state([input_state])
         self.speed_field.state([input_state])

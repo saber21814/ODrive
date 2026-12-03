@@ -211,6 +211,55 @@ class TcpOpenLoopTest(unittest.TestCase):
         self.assertTrue(stopped["stop_confirmed"])
         self.assertEqual(set(self.writes(OpenCommand.STOP)), set(range(1, 7)))
 
+    def test_session_return_over_tcp_negates_the_six_board_profile(self):
+        link = self.start()
+        self.until(link, lambda view: view["ready"])
+        self.assertTrue(link.mark_home())
+        self.assertTrue(link.run(DEFAULT_ROWS, 3000))
+        self.until(link, lambda view: view["ready"] and view["home_steps"] == 1)
+        self.assertTrue(link.return_home())
+        finished = self.until(link, lambda view: view["ready"] and view["home_steps"] == 0)
+        self.assertTrue(finished["returning"] and finished["stop_confirmed"])
+        self.assertEqual([tuple(board.prepared) for board in self.boards],
+                         [(-r[0], -r[1], *r[2:], 3000) for r in DEFAULT_ROWS])
+        self.assertEqual(len(self.writes(OpenCommand.START_AT)), 12)
+        self.assertEqual(self.boards[2].entered, [])
+
+    def test_stop_during_session_return_cancels_the_remaining_moves(self):
+        link = self.start()
+        self.until(link, lambda view: view["ready"])
+        self.assertTrue(link.mark_home())
+        for count in (1, 2):
+            self.assertTrue(link.run(DEFAULT_ROWS, 3000))
+            self.until(link, lambda view: view["ready"] and view["home_steps"] == count)
+        for board in self.boards:
+            board.motion_time = 1
+        self.assertTrue(link.return_home())
+        self.until(link, lambda view: view["state"] == "running" and view["returning"])
+        link.stop()
+        stopped = self.until(link, lambda view: view["ready"] and view["state"] == "stopped")
+        self.assertTrue(stopped["stop_confirmed"])
+        self.assertFalse(stopped["home_marked"])
+        self.assertEqual(stopped["home_steps"], 0)
+        self.assertFalse(link.return_home())
+        self.assertEqual(len(self.writes(OpenCommand.START_AT)), 18)
+        self.assertEqual(set(self.writes(OpenCommand.STOP)), set(range(1, 7)))
+
+    def test_idle_reconnect_does_not_revalidate_the_session_origin(self):
+        link = self.start()
+        self.until(link, lambda view: view["ready"])
+        self.assertTrue(link.mark_home())
+        self.assertTrue(link.run(DEFAULT_ROWS, 3000))
+        self.until(link, lambda view: view["ready"] and view["home_steps"] == 1)
+        self.boards[0].unplugged = True
+        self.until(link, lambda view: not view["boards"][0]["connected"] and not view["home_marked"])
+        self.boards[0].unplugged = False
+        reconnected = self.until(link, lambda view: view["ready"])
+        self.assertFalse(reconnected["home_marked"])
+        self.assertEqual(reconnected["home_steps"], 0)
+        self.assertFalse(link.return_home())
+        self.assertEqual(len(self.writes(OpenCommand.START_AT)), 6)
+
     def test_tcp_heartbeat_allows_measured_round_trip_for_heartbeat_and_status(self):
         self.register((2,))
         self.boards[1].reply_delay = 0.025

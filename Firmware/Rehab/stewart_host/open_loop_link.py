@@ -161,6 +161,7 @@ class OpenChannel:
         self.client = client
         self.updated = self.synced = self.retry_at = 0.0
         self.offset_ms = None
+        self.connection_generation = 0
         self.view = self._unavailable("未连接" if board.serial else "待登记")
         self.last_status = None
 
@@ -179,6 +180,7 @@ class OpenChannel:
                 if not reconnect:
                     raise ConnectionError(f"{self.client.transport}已断开")
                 self.client.connect()
+                self.connection_generation += 1
             before = now_s()
             status, legacy = self.client.open_status(deadline)
             after = now_s()
@@ -202,7 +204,8 @@ class OpenChannel:
                            started_tick=started, axis_state=state, outcome=outcome,
                            armed=bool(flags & 1), eligible=bool(flags & 2), quiescent=bool(flags & 4),
                            target_rad=target, travelled_rad=travelled)
-            row.update(connected=True, transport_detail=self.client.detail, port=self.client.endpoint)
+            row.update(connected=True, transport_detail=self.client.detail, port=self.client.endpoint,
+                       connection_generation=self.connection_generation)
             self.updated, self.view = after, row
             self.last_status = row
         except IO_ERRORS as exc:
@@ -271,6 +274,10 @@ class OpenLoopLink:
         self.fault_history, self.firmware_repo = fault_history, firmware_repo
         self.job_context = {}
         self.diagnosing = False
+        self.home_boundary = None
+        self.home_moves = []
+        self.home_notice = "在平台处于实际起点时，点击「设为起点」"
+        self.returning = False
         self._publish("尚未连接")
 
     def start(self):
@@ -361,11 +368,58 @@ class OpenLoopLink:
         rows = self._validate(rows, 6, duration_ms, "六路")
         return self._queue(rows, duration_ms, "", action=action, direction=direction) is not None
 
-    def _queue(self, rows, duration_ms, serial, *, action="", direction=""):
+    @staticmethod
+    def _motion_boundary(boards):
+        if any(not row["connected"] or row["tick"] is None or row["fault"]
+               or row["axis_state"] != IDLE or row["armed"] is not False or not row["quiescent"]
+               or row["phase"] not in QUIESCENT_PHASES for row in boards):
+            return None
+        return tuple((row["connection_generation"], row["epoch"], row["tick"]) for row in boards)
+
+    def _forget_home(self, message):
+        if self.home_boundary is not None:
+            self.home_boundary = None
+            self.home_moves.clear()
+            self.home_notice = message
+
+    def _refresh_home(self, boards):
+        if self.home_boundary is None:
+            return
+        current = self._motion_boundary(boards)
+        if current is None or any(
+                old[:2] != new[:2] or ((new[2] - old[2]) & 0xFFFFFFFF) >= 0x80000000
+                for old, new in zip(self.home_boundary, current)):
+            self._forget_home("板卡连接、故障或运动批次已变化，请核对实际位置后重新设为起点")
+        else:
+            self.home_boundary = current
+
+    def mark_home(self):
+        with self.lock:
+            if not self.view["ready"] or self.cancel.is_set() or self.shutdown.is_set():
+                return False
+            boundary = self._motion_boundary(self.view["boards"])
+            if boundary is None:
+                return False
+            self.home_boundary = boundary
+            self.home_moves.clear()
+            self.home_notice = "已设本次会话起点"
+            self.view.update(home_marked=True, home_steps=0, home_notice=self.home_notice)
+        self.wake.set()
+        return True
+
+    def return_home(self):
+        return self._queue(None, None, "", action="返回起点", returning=True) is not None
+
+    def _queue(self, rows, duration_ms, serial, *, action="", direction="", returning=False):
         with self.lock:
             ready = (self.view["single_ready"] and self.wanted_single == serial) if serial else self.view["ready"]
             if not ready or self.view["busy"] or self.cancel.is_set() or self.shutdown.is_set():
                 return None
+            if returning and (self.home_boundary is None or not self.home_moves):
+                return None
+            if serial:
+                self._forget_home("已请求单杆移动，请核对实际位置后重新设为起点")
+            self.returning = returning
             self.job_id = (self.job_id or 0) + 1
             self.run_serial = serial
             self.job_active = True
@@ -376,7 +430,9 @@ class OpenLoopLink:
             self.single_result = None
             self.clear_notice = ""
             self.view.update(single_clear_ready=False, clear_notice="", ready=False, single_ready=False, busy=True, run_serial=serial, job_id=self.job_id,
-                             single_result=None, state="preparing", reason="等待启动确认")
+                             single_result=None, state="preparing", reason="等待启动确认", returning=returning,
+                             home_marked=self.home_boundary is not None, home_steps=len(self.home_moves),
+                             home_notice=self.home_notice)
             job_id = self.job_id
         self.wake.set()
         return job_id
@@ -418,6 +474,9 @@ class OpenLoopLink:
             busy = self.job_active or self.clearing or self.diagnosing or not self.stop_confirmed
             available = (not busy and self.state != "offline"
                          and not self.cancel.is_set() and not self.shutdown.is_set())
+            boards = [channel.view.copy() for channel in self.channels]
+            if not self.job_active:
+                self._refresh_home(boards)
             selected = self.single if self.single and self.single.board.serial == self.wanted_single else None
             state = "preparing" if self.pending is not None else self.state
             if self.pending is not None:
@@ -429,7 +488,9 @@ class OpenLoopLink:
                              single_clear_ready=bool(available and selected and selected.is_still(now_s() - SYNC_MAX_AGE)),
                              clearing=self.clearing, clear_notice=self.clear_notice,
                              run_serial=self.run_serial, job_id=self.job_id, single_result=self.single_result,
-                             boards=[channel.view.copy() for channel in self.channels])
+                             boards=boards, returning=self.returning,
+                             home_marked=self.home_boundary is not None, home_steps=len(self.home_moves),
+                             home_notice=self.home_notice)
 
     def _parallel(self, call, arguments, deadline, *, early=True):
         futures = {self.workers[ch].submit(call, ch, *args, deadline): ch for ch, args in arguments}
@@ -611,6 +672,12 @@ class OpenLoopLink:
     def _run_job(self, rows, duration_ms, channels, label):
         self.job_epoch = None
         self._poll(channels, True)
+        if not self.run_serial:
+            with self.lock:
+                self._refresh_home([ch.view for ch in channels])
+                if self.returning and self.home_boundary is None:
+                    self.state = "stopped"
+                    return "取消返回起点 · " + self.home_notice
         if self.cancel.is_set():
             self.state = "stopped"
             return "启动已取消"
@@ -655,6 +722,33 @@ class OpenLoopLink:
             return f"{why} · {'已停止' if self.stop_confirmed else '停止未确认'}"
         self.state = "complete"
         return f"{label}电角指令已完成"
+
+    def _finish_home_move(self, rows, duration_ms):
+        with self.lock:
+            if self.home_boundary is None:
+                return
+            if self.state != "complete":
+                self._forget_home("动作中断，请核对实际位置后重新设为起点")
+                return
+            self.home_moves.append((rows, duration_ms))
+            self.home_boundary = self._motion_boundary([ch.view for ch in self.channels])
+            self.home_notice = "可按电角指令原路返回"
+
+    def _run_home(self):
+        while self.home_moves:
+            rows, duration_ms = self.home_moves[-1]
+            reverse = tuple((-angle, -velocity, acceleration, current, ramp)
+                            for angle, velocity, acceleration, current, ramp in rows)
+            reason = self._run_job(reverse, duration_ms, self.channels, "返回起点")
+            with self.lock:
+                if self.state != "complete":
+                    self._forget_home("返回中断，请核对实际位置后重新设为起点")
+                    return reason
+                self.home_moves.pop()
+                self.home_boundary = self._motion_boundary([ch.view for ch in self.channels])
+        with self.lock:
+            self.home_notice = "已完成本次会话的反向电角指令，请核对实际位置"
+            return self.home_notice
 
     def _watch_other_channels(self, channel, now):
         for other in self.channels:
@@ -744,8 +838,13 @@ class OpenLoopLink:
                     self._update_single(serial, single_worker)
                     clear_done = None
                     if pending is not None:
-                        channels = (self.single,) if run_serial else self.channels
-                        reason = self._run_job(*pending, channels, "单杆" if run_serial else "六路")
+                        if self.returning:
+                            reason = self._run_home()
+                        else:
+                            channels = (self.single,) if run_serial else self.channels
+                            reason = self._run_job(*pending, channels, "单杆" if run_serial else "六路")
+                            if not run_serial:
+                                self._finish_home_move(*pending)
                     elif pending_clear is not None:
                         wait(self.other_polls.values())
                         self.other_polls.clear()
