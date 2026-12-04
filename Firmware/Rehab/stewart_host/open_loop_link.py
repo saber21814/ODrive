@@ -240,7 +240,7 @@ class GroupFault(RuntimeError):
 
 class OpenLoopLink:
     def __init__(self, boards_path, *, drivers=usb_drivers, ethernet=False, address_for=board_address,
-                 fault_history=None, firmware_repo=None):
+                 fault_history=None, firmware_repo=None, usb_monitor=None):
         self.boards = read_boards(boards_path)
         self.ethernet = ethernet
         self.directory = None if ethernet else UsbDirectory(drivers)
@@ -272,6 +272,8 @@ class OpenLoopLink:
         self.unknown_stop = None
         self.deferred_fault = None
         self.fault_history, self.firmware_repo = fault_history, firmware_repo
+        self.usb_monitor = usb_monitor if ethernet else None
+        self.monitor_key = None
         self.job_context = {}
         self.diagnosing = False
         self.home_boundary = None
@@ -678,7 +680,39 @@ class OpenLoopLink:
             return f"{detail} · 板端故障 {channel.view['fault']}"
         return detail or "已读回，板端无故障"
 
+    def _monitor_event(self, event_type, **fields):
+        if self.monitor_key is not None:
+            self.usb_monitor.notify(event_type, key=self.monitor_key, **fields)
+
     def _run_job(self, rows, duration_ms, channels, label):
+        if self.usb_monitor is None or self.run_serial:
+            return self._execute_job(rows, duration_ms, channels, label)
+        self.monitor_key = uuid4().hex
+        self._monitor_event("begin", begin_s=now_s(), job_id=self.job_id,
+                            timestamp=datetime.now().astimezone().isoformat(timespec="milliseconds"),
+                            transport="TCP", action=self.job_context["action"], direction=self.job_context["direction"],
+                            duration_ms=duration_ms,
+                            boards=tuple(dict(slot=ch.board.slot, serial=ch.board.serial, command=dict(zip(
+                                ("target_rad", "velocity_rad_s", "acceleration_rad_s2", "current_a", "ramp_s"), row)))
+                                         for ch, row in zip(channels, rows)))
+        try:
+            return self._execute_job(rows, duration_ms, channels, label)
+        finally:
+            self._monitor_event("finish", finish_s=now_s(), result=self.state, batch=self.job_epoch,
+                                stop_confirmed=self.stop_confirmed,
+                                final_boards=tuple(dict(slot=ch.board.slot, serial=ch.board.serial,
+                                    batch=ch.view["epoch"], travelled_rad=ch.view["travelled_rad"],
+                                    started_tick=ch.view["started_tick"], axis_state=ch.view["axis_state"],
+                                    armed=ch.view["armed"]) for ch in channels))
+            self.monitor_key = None
+
+    def _monitor_fault(self, event):
+        if event is not None:
+            self._monitor_event("fault", fault_id=event["id"], first_report_s=now_s(),
+                                first_reported_slots=tuple(rod["slot"] for rod in event["rods"]
+                                                           if rod["role"] == "first_reported"))
+
+    def _execute_job(self, rows, duration_ms, channels, label):
         self.job_epoch = None
         self.job_may_move = False
         self._poll(channels, True)
@@ -698,7 +732,9 @@ class OpenLoopLink:
                 problems = [(ch.board.slot, ch.view["fault"] or "板卡未就绪")
                             for ch in channels if not ch.can_start(now_s())]
                 event = self._new_fault_event(GroupFault(reason, problems), rows, duration_ms, channels)
+                self._monitor_fault(event)
                 confirmed = all(ch.is_still(now_s() - SYNC_MAX_AGE) for ch in channels)
+                self._monitor_event("stop", stop_readback_s=now_s(), stop_confirmed=confirmed)
                 self._record_fault(event, channels, confirmed=confirmed)
                 return self._fault_summary(event, reason)
             return reason
@@ -715,6 +751,7 @@ class OpenLoopLink:
             schedule = [(ch, START_AT.pack(epoch, (clock_ms(due) + ch.offset_ms) & 0xFFFFFFFF))
                         for ch in channels]
             self._require(self._broadcast(OpenCommand.START_AT, schedule, due - START_RESERVE), "定时启动失败")
+            self._monitor_event("scheduled", planned_start_s=due, batch=epoch)
             self.state = "scheduled"
             self._publish(f"{label}已确认启动计划")
             self._monitor(epoch, group, due, duration_ms)
@@ -722,11 +759,16 @@ class OpenLoopLink:
             why = str(exc)
             event = (self._new_fault_event(exc, rows, duration_ms, channels)
                      if self.fault_history is not None else None)
+            if not exc.operator:
+                self._monitor_fault(event)
             self.state = "stopping"
             self._publish(f"{why} · 正在确认{label}停止")
             self.stop_confirmed = self._confirm_stop(epoch, channels)
+            self._monitor_event("stop", stop_readback_s=now_s(), stop_confirmed=self.stop_confirmed)
             self.state = "stopped" if self.cancel.is_set() and self.stop_confirmed else "fault"
             if event is not None and (not exc.operator or not self.stop_confirmed):
+                if exc.operator:
+                    self._monitor_fault(event)
                 self._record_fault(event, channels, confirmed=self.stop_confirmed)
                 why = self._fault_summary(event, why)
             return f"{why} · {'已停止' if self.stop_confirmed else '停止未确认'}"

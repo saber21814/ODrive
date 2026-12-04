@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from zipfile import ZipFile
 
-from fault_history import FaultHistory, classify_faults, rod_reason
+from fault_history import FaultHistory, classify_faults, rod_reason, write_monitor_trace
 
 
 def incident(event_id, timestamp="2026-12-02T17:05:10+08:00", *, stop_confirmed=True):
@@ -101,6 +101,66 @@ class FaultHistoryTests(unittest.TestCase):
             self.assertEqual(rows[5]["停机状态"], "停止未确认")
             self.assertNotIn("原始记录/next.json", archive.namelist())
             self.assertEqual(json.loads(archive.read("原始记录/one.json"))["rods"][0]["faults"]["system"], 8)
+
+    def test_export_matches_usb_monitor_trace_by_record_and_preserves_time_and_extra_fields(self):
+        self.history.submit(incident("one"))
+        self.history.submit(incident("other-date", "2026-12-03T00:00:00+08:00"))
+        self.assertTrue(self.history.flush(timeout=2))
+        trace = {"metadata": {"serial": "2065378F4247", "begin_s": 42.0, "batch": 3681348167},
+                 "samples": [{"started_s": 41.97, "ended_s": 41.99, "ia_a": 5.25,
+                              "driver_error": 8, "extra": {"quality": "valid"}},
+                             {"started_s": 42.17, "axis_state": 1, "ia_a": float("nan")}]}
+        for record_id in ("one", "other-date", "orphan"):
+            write_monitor_trace(self.history.directory, record_id, trace)
+        destination = self.root / "故障包.zip"
+        self.assertEqual(self.history.export(destination, "2026-12-02", "2026-12-02"), 1)
+        with ZipFile(destination) as archive:
+            self.assertEqual(set(archive.namelist()), {"故障汇总.csv", "原始记录/one.json",
+                                                       "监测数据/one.csv", "监测数据/one.json"})
+            details = json.loads(archive.read("监测数据/one.json"))
+            self.assertEqual(details["record_id"], "one")
+            self.assertEqual(details["serial"], "2065378F4247")
+            self.assertEqual(details["sample_count"], 2)
+            original = json.loads(archive.read("原始记录/one.json"))
+            self.assertEqual(original["rods"][0]["serial"], "2064378F4247")
+            raw_csv = archive.read("监测数据/one.csv")
+            self.assertTrue(raw_csv.startswith(b"\xEF\xBB\xBF"))
+            first, last = csv.DictReader(raw_csv.decode("utf-8-sig").splitlines())
+            self.assertEqual(first["elapsed_s"], "-0.03")
+            self.assertEqual(first["started_s"], "41.97")
+            self.assertEqual(first["ia_a"], "5.25")
+            self.assertEqual(json.loads(first["extra"]), {"quality": "valid"})
+            self.assertEqual(last["ia_a"], "")
+
+    def test_partial_monitor_exports_keep_original_record_without_uncommitted_data(self):
+        self.history.submit(incident("missing"))
+        self.history.submit(incident("corrupt"))
+        self.assertTrue(self.history.flush(timeout=2))
+        trace = {"metadata": {}, "samples": []}
+        for record_id in ("missing", "corrupt"):
+            write_monitor_trace(self.history.directory, record_id, trace)
+        monitor_dir = self.history.directory / "监测数据"
+        (monitor_dir / "missing.json").unlink()
+        (monitor_dir / "corrupt.csv").write_bytes(b"partial replacement")
+        destination = self.root / "故障包.zip"
+        self.assertEqual(self.history.export(destination), 2)
+        with ZipFile(destination) as archive:
+            self.assertEqual(set(archive.namelist()), {"故障汇总.csv", "原始记录/missing.json", "原始记录/corrupt.json"})
+
+    def test_monitor_reference_record_is_exportable_as_a_nonfault_comparison(self):
+        event = incident("reference")
+        event.update(kind="monitor", reason="正常动作监测对照", rods=[{"slot": 2, "role": "participant"}])
+        self.history.submit(event)
+        self.assertTrue(self.history.flush(timeout=2))
+        write_monitor_trace(self.history.directory, "reference", {"metadata": {}, "samples": []})
+        destination = self.root / "监测.zip"
+        self.assertEqual(self.history.export(destination), 1)
+        with ZipFile(destination) as archive:
+            entry, = csv.DictReader(archive.read("故障汇总.csv").decode("utf-8-sig").splitlines())
+            self.assertEqual(entry["试验"], "监测对照")
+            self.assertEqual(entry["通道结果"], "参与通道")
+            self.assertEqual(entry["电机故障码"], "")
+            self.assertIn("监测数据/reference.csv", archive.namelist())
 
     def test_empty_or_invalid_filter_does_not_replace_previous_export(self):
         destination = self.root / "existing.zip"

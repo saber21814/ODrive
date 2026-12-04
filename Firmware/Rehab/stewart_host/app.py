@@ -14,6 +14,7 @@ from native_faults import CLEAR_COMMAND_TIMEOUT
 from open_loop_panel import OpenLoopPanel
 from provision_panel import ProvisionDialog
 from single_rod_panel import SingleRodPanel
+from usb_monitor import UsbMonitor
 from vision import CameraWorker, read_imu
 
 
@@ -52,6 +53,7 @@ class DesktopApp:
         self.motion = motion
         self.root, self.args = root, args
         self.fault_history = FaultHistory(Path(args.boards).parent / "故障记录")
+        self.usb_monitor = UsbMonitor(self.fault_history)
         self.platform_path = args.platform or motion.DEFAULT_CONFIG
         self.config = motion.load_config(self.platform_path)
         self.last_tick = time.monotonic()
@@ -251,6 +253,7 @@ class DesktopApp:
             self.view.set(self.active_view)
             self.notice.set("请先停止开环试验并确认 PWM 已关闭")
             return
+        self.open_panel.disable_usb_monitor()
         self.stop()
         if self.link is not None:
             self.retiring_thread = self.link.thread
@@ -290,11 +293,21 @@ class DesktopApp:
             self.retiring_thread = self.link.thread
             self.link.close()
             self.link = None
+        released = self.open_panel.disable_usb_monitor(release=True)
         self.sample = {"reason": "USB 板卡配置中，运动连接已暂停"}
-        self.provisioning = ProvisionDialog(self, network=network, preferred_serial=serial)
+        dialog = self.provisioning = ProvisionDialog(self, network=network, preferred_serial=serial)
         self.view_picker.state(("disabled",))
         self.redraw()
-        self.provisioning.start()
+
+        def start_after_usb_release():
+            if self.provisioning is not dialog:
+                return
+            if released.is_set():
+                dialog.start()
+            else:
+                self.root.after(25, start_after_usb_release)
+
+        start_after_usb_release()
 
     def finish_provisioning(self):
         self.provisioning = None
@@ -317,7 +330,8 @@ class DesktopApp:
 
                 link = OpenLoopLink(self.args.boards, ethernet=view == ETHERNET_VIEW,
                                     fault_history=self.fault_history,
-                                    firmware_repo=self.open_panel.settings.get("firmware_repo"))
+                                    firmware_repo=self.open_panel.settings.get("firmware_repo"),
+                                    usb_monitor=self.usb_monitor if view == ETHERNET_VIEW else None)
                 if self.single_panel.serial and not link.select_single(self.single_panel.serial):
                     self.single_panel.serial = ""
             else:
@@ -616,21 +630,24 @@ class DesktopApp:
         else:
             open_state = {}
 
+        def close_window():
+            self.usb_monitor.close()
+            self.fault_history.close()
+            self.root.destroy()
+
         if retiring is not None and retiring.is_alive():
             wait_for_io = max(CLEAR_COMMAND_TIMEOUT if open_state.get("clearing") else 0,
                               USB_FAULT_TIMEOUT if open_state.get("diagnosing") else 0)
             deadline = time.monotonic() + 1.5 + wait_for_io
             def finish():
                 if not retiring.is_alive() or time.monotonic() >= deadline:
-                    self.fault_history.close()
-                    self.root.destroy()
+                    close_window()
                 else:
                     self.root.after(20, finish)
 
             finish()
         else:
-            self.fault_history.close()
-            self.root.destroy()
+            close_window()
 
 
 class LiveMotion:
@@ -772,6 +789,7 @@ def main(argv=None):
             assert app.lift_button.instate(["disabled"])
             assert app.ball_button.instate(["disabled"])
             assert app.open_panel.start_button.instate(["disabled"])
+            assert not app.open_panel.monitor_frame.winfo_manager()
             assert app.open_tabs.winfo_manager() == "pack" and not app.motion_panel.winfo_manager()
             assert app.open_tabs.select() == str(app.open_panel)
             app.open_tabs.select(app.single_panel)
@@ -788,6 +806,8 @@ def main(argv=None):
             assert app.network_setup_button.winfo_manager() == "grid"
             assert app.network_setup_button.instate(["!disabled"])
             assert app.open_tabs.winfo_manager() == "pack"
+            assert app.open_panel.monitor_frame.winfo_manager() == "grid"
+            assert not app.open_panel.monitor_enabled.get()
             assert app.single_panel.clear_button.instate(["disabled"])
             app.close()
             print("FOC-stewart Tk simulation smoke passed")

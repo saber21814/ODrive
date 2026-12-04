@@ -3,6 +3,7 @@
 from copy import deepcopy
 import csv
 from datetime import date, datetime
+from hashlib import sha256
 from io import StringIO
 import json
 import math
@@ -132,8 +133,15 @@ ROLES = {
     "stop_unconfirmed": "停止未确认",
     "participant": "参与通道",
 }
-KINDS = {"single": "单杆", "group": "六路联动"}
+KINDS = {"single": "单杆", "group": "六路联动", "monitor": "监测对照"}
 ID_PATTERN = re.compile(r"[a-zA-Z0-9_-]{1,64}")
+MONITOR_FOLDER = "监测数据"
+MONITOR_SAMPLE_FIELDS = (
+    "started_s", "ended_s", "uptime_ms", "ia_a", "ib_a", "ic_a", "id_command_a", "iq_command_a",
+    "id_a", "iq_a", "voltage_v", "ibus_a", "axis_state", "pwm_enabled", "system_error",
+    "axis_error", "motor_error", "driver_error", "brake_armed", "brake_saturated",
+    "effective_current_limit_a",
+)
 
 
 def _raw_mask(value):
@@ -200,6 +208,59 @@ def _atomic_write(path, write):
 
 def _json_text(event):
     return json.dumps(event, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
+
+
+def _monitor_trace_paths(directory, record_id):
+    if not isinstance(record_id, str) or not ID_PATTERN.fullmatch(record_id):
+        raise ValueError("监测记录编号无效")
+    folder = Path(directory) / MONITOR_FOLDER
+    return folder / f"{record_id}.csv", folder / f"{record_id}.json"
+
+
+def _monitor_csv(rows, begin_s):
+    output = StringIO(newline="")
+    # Keep common channels in fixed order and retain any additional fields.
+    fixed = ("elapsed_s", *MONITOR_SAMPLE_FIELDS)
+    extras = sorted({key for row in rows for key in row} - set(fixed))
+    writer = csv.DictWriter(output, fieldnames=(*fixed, *extras))
+    writer.writeheader()
+    for row in rows:
+        values = {key: json.dumps(value, ensure_ascii=False, allow_nan=False)
+                  if isinstance(value, (dict, list)) else value for key, value in row.items()}
+        started_s = row.get("started_s")
+        values["elapsed_s"] = (round(started_s - begin_s, 9)
+                               if isinstance(started_s, (int, float)) and isinstance(begin_s, (int, float)) else None)
+        writer.writerow(values)
+    return output.getvalue().encode("utf-8-sig")
+
+
+def write_monitor_trace(directory, record_id, trace):
+    """Write USB samples and publish their metadata only after the CSV is complete."""
+    samples_path, metadata_path = _monitor_trace_paths(directory, record_id)
+    metadata = _sanitize(trace["metadata"])
+    samples = _sanitize(list(trace["samples"]))
+    content = _monitor_csv(samples, metadata.get("begin_s"))
+    metadata.update(record_id=record_id, csv_sha256=sha256(content).hexdigest(), sample_count=len(samples))
+    manifest = _json_text(metadata)
+    samples_path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write(samples_path, lambda temporary: temporary.write_bytes(content))
+    _atomic_write(metadata_path, lambda temporary: temporary.write_text(manifest, encoding="utf-8"))
+
+
+def _monitor_trace_entries(directory, record_id):
+    samples_path, metadata_path = _monitor_trace_paths(directory, record_id)
+    try:
+        manifest = metadata_path.read_bytes()
+        metadata = json.loads(manifest)
+        if not isinstance(metadata, dict) or metadata.get("record_id") != record_id:
+            return ()
+        content = samples_path.read_bytes()
+    except (OSError, ValueError):
+        return ()
+    # Also catches a partial replacement of an existing trace during export.
+    if metadata.get("csv_sha256") != sha256(content).hexdigest():
+        return ()
+    return ((samples_path.name, content), (metadata_path.name, manifest))
 
 
 def _filter_dates(start, end):
@@ -301,6 +362,8 @@ class FaultHistory:
                 archive.writestr("故障汇总.csv", _summary_csv(events))
                 for event in events:
                     archive.writestr(f"原始记录/{event['id']}.json", _json_text(event))
+                    for name, content in _monitor_trace_entries(self.directory, event["id"]):
+                        archive.writestr(f"{MONITOR_FOLDER}/{name}", content)
 
         _atomic_write(Path(path), write_zip)
         return len(events)
@@ -361,7 +424,7 @@ class FaultHistoryDialog(tk.Toplevel):
         self.table.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side="right", fill="y")
         self.table.pack(side="left", fill="both", expand=True)
-        for column, name, width in zip(columns, ("时间", "试验动作", "首先报告", "停机"), (188, 130, 328, 92)):
+        for column, name, width in zip(columns, ("时间", "试验动作", "首先报告 / 结果", "停机"), (188, 130, 328, 92)):
             self.table.heading(column, text=name, anchor="w")
             self.table.column(column, width=width, minwidth=80, stretch=column == "reason", anchor="w")
         self.table.bind("<<TreeviewSelect>>", self._show_selected)
@@ -390,8 +453,11 @@ class FaultHistoryDialog(tk.Toplevel):
         for event in events:
             first = [f"{rod.get('slot') or '单'}号 · {rod_reason(rod)}"
                      for rod in (event.get("rods") or ()) if rod.get("role") == "first_reported"]
+            action = event.get("action") or KINDS.get(event.get("kind"), "")
+            if event.get("kind") == "monitor" and event.get("action"):
+                action = f"监测对照 · {action}"
             self.table.insert("", "end", iid=event["id"],
-                              values=(event["timestamp"], event.get("action") or KINDS.get(event.get("kind"), ""),
+                              values=(event["timestamp"], action,
                                       "；".join(first) or event.get("reason"), _confirmed(event.get("stop_confirmed"))))
         if events:
             target = selected[0] if selected and selected[0] in self.events else events[0]["id"]
@@ -410,7 +476,10 @@ class FaultHistoryDialog(tk.Toplevel):
         event = self.events.get(selected[0]) if selected else None
         lines = []
         if event:
-            lines.append(event.get("reason") or "故障记录")
+            lines.append(event.get("reason") or KINDS.get(event.get("kind"), "故障记录"))
+            samples_path, metadata_path = _monitor_trace_paths(self.history.directory, event["id"])
+            if metadata_path.is_file() and samples_path.is_file():
+                lines.append("包含 USB 详细监测数据，随记录导出")
             for rod in event.get("rods") or ():
                 lines.append(f"{rod.get('slot') or '单'}号 {rod.get('serial', '')} · "
                              f"{ROLES.get(rod.get('role'), '')} · {rod_reason(rod)}")

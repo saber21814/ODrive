@@ -15,6 +15,7 @@ from fault_history import FaultHistory
 from open_loop_link import STATUS, OpenCommand, OpenLoopLink, OpenPhase
 from rh_transport import Command, HEADER, IDENTITY, WORD
 from test_open_loop_link import BoardModel, DEFAULT_ROWS, custom_lift_profile
+from usb_monitor import UsbMonitor
 from usb_provision import BENCH_STATUS, BENCH_STATUS_COMMAND, BOARD_V13
 
 
@@ -85,6 +86,14 @@ class BoardServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
 
+class MonitorEvents:
+    def __init__(self):
+        self.events = []
+
+    def notify(self, event_type, **fields):
+        self.events.append((event_type, fields))
+
+
 class TcpOpenLoopTest(unittest.TestCase):
     def setUp(self):
         self.resources = ExitStack()
@@ -101,7 +110,7 @@ class TcpOpenLoopTest(unittest.TestCase):
             {"slot": slot, "serial": f"{slot:012X}" if slot in slots else ""} for slot in range(1, 7)
         ]}), encoding="utf-8")
 
-    def start(self, slots=range(1, 7), *, history=None):
+    def start(self, slots=range(1, 7), *, history=None, monitor=None):
         for slot in slots:
             server = self.resources.enter_context(BoardServer(("127.0.0.1", 0), Handler))
             server.board = self.boards[slot - 1]
@@ -111,7 +120,7 @@ class TcpOpenLoopTest(unittest.TestCase):
             self.resources.callback(server.shutdown)
         link = OpenLoopLink(self.boards_path, ethernet=True,
                             address_for=lambda slot: self.addresses.get(slot, ("127.0.0.1", 0)),
-                            fault_history=history)
+                            fault_history=history, usb_monitor=monitor)
         link.start()
         self.resources.callback(self.finish, link)
         return link
@@ -140,9 +149,10 @@ class TcpOpenLoopTest(unittest.TestCase):
 
     def test_group_regen_fault_is_read_after_stop_and_all_peers_are_distinct(self):
         history = self.history()
+        monitor = MonitorEvents()
         for board in self.boards:
             board.motion_time = 2.0
-        link = self.start(history=history)
+        link = self.start(history=history, monitor=monitor)
         self.until(link, lambda v: v["ready"])
         self.assertTrue(link.run([DEFAULT_ROWS[0]] * 6, 2500, action="Y", direction="反向"))
         self.until(link, lambda v: v["state"] == "running")
@@ -163,6 +173,12 @@ class TcpOpenLoopTest(unittest.TestCase):
         stop_times = [ts for ts, _, kind, cmd in self.events if kind == "write" and cmd == OpenCommand.STOP]
         reads = [ts for ts, _, kind, cmd in self.events if kind == "write" and cmd == BENCH_STATUS_COMMAND]
         self.assertGreater(reads[0], max(stop_times))
+        recorded = dict(monitor.events)
+        self.assertEqual(list(recorded), ["begin", "scheduled", "fault", "stop", "finish"])
+        self.assertEqual({fields["key"] for fields in recorded.values()}, {recorded["begin"]["key"]})
+        self.assertEqual(recorded["fault"]["fault_id"], event["id"])
+        self.assertEqual(recorded["fault"]["first_reported_slots"], (1,))
+        self.assertEqual(recorded["finish"]["batch"], event["batch"])
 
     def test_two_faults_in_same_poll_are_both_first_reported(self):
         history = self.history()
@@ -181,7 +197,21 @@ class TcpOpenLoopTest(unittest.TestCase):
         self.assertEqual([(rod["slot"], rod["faults"]["system"]) for rod in first], [(1, 8), (2, 4)])
 
     def test_six_independent_tcp_endpoints_schedule_common_time(self):
-        link = self.start()
+        entered, release = threading.Event(), threading.Event()
+
+        class BlockedUsbMonitor(UsbMonitor):
+            def _launch(self, now):
+                entered.set()
+                release.wait(5)
+                self.retry_at = now + 60
+
+        history = self.history()
+        monitor = BlockedUsbMonitor(history)
+        self.resources.callback(monitor.close)
+        self.resources.callback(release.set)
+        monitor.configure("000000000002")
+        self.assertTrue(entered.wait(2))
+        link = self.start(history=history, monitor=monitor)
         ready = self.until(link, lambda v: v["ready"])
         self.assertEqual(ready["unregistered"], ())
         self.assertEqual(ready["boards"][0]["port"], f"127.0.0.1:{self.addresses[1][1]}")
@@ -193,6 +223,7 @@ class TcpOpenLoopTest(unittest.TestCase):
         self.assertEqual(sorted(self.writes(OpenCommand.PREPARE)), list(range(1, 7)))
         self.assertEqual(sorted(self.writes(OpenCommand.START_AT)), list(range(1, 7)))
         self.assertTrue(self.writes(OpenCommand.HEARTBEAT))
+        self.assertFalse(release.is_set())
         started = [board.entered[0] for board in self.boards if board.entered]
         self.assertEqual(len(started), 5)
         self.assertLessEqual(max(started) - min(started), 8)
@@ -226,7 +257,8 @@ class TcpOpenLoopTest(unittest.TestCase):
         self.assertEqual(self.boards[2].entered, [])
 
     def test_stop_during_session_return_can_resume_only_remaining_moves(self):
-        link = self.start()
+        monitor = MonitorEvents()
+        link = self.start(monitor=monitor)
         self.until(link, lambda view: view["ready"])
         self.assertTrue(link.mark_home())
         for count in (1, 2):
@@ -249,6 +281,10 @@ class TcpOpenLoopTest(unittest.TestCase):
         self.assertTrue(link.return_home())
         self.until(link, lambda view: view["ready"] and view["home_steps"] == 0)
         self.assertEqual(len(self.writes(OpenCommand.START_AT)), 30)
+        traces = [fields for event, fields in monitor.events if event == "finish"]
+        self.assertEqual(len({fields["key"] for fields in traces}), 5)
+        self.assertEqual(len({fields["batch"] for fields in traces}), 5)
+        self.assertEqual([fields["result"] for fields in traces], ["complete", "complete", "stopped", "complete", "complete"])
         for board, row in zip(self.boards, DEFAULT_ROWS):
             self.assertEqual([move[1][0] for move in board.prepares],
                              [row[0], row[0], -row[0], -row[0] / 2, -row[0]])

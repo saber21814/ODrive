@@ -26,6 +26,8 @@ ACTIVE = {"preparing", "scheduled", "running", "stopping"}
 STATES = {"idle": "待机", "preparing": "准备中", "scheduled": "等待同步启动", "running": "运行中",
           "stopping": "正在停止", "complete": "电角目标完成", "stopped": "已停止",
           "fault": "故障", "offline": "未连接"}
+MONITOR_STATES = {"off": "未启用", "waiting": "等待 USB", "connected": "USB 已连接",
+                  "sampling": "采样中", "interrupted": "监测中断"}
 
 
 def group_timing(targets):
@@ -131,6 +133,10 @@ def text_number(value):
     return "—" if value is None else f"{value:+.2f}"
 
 
+def monitor_value(value, digits=2):
+    return f"{value:.{digits}f}" if isinstance(value, (int, float)) and math.isfinite(value) else "—"
+
+
 class OpenLoopPanel(ttk.Frame):
     def __init__(self, parent, app):
         super().__init__(parent, style="Workspace.TFrame", padding=(20, 18))
@@ -178,6 +184,7 @@ class OpenLoopPanel(ttk.Frame):
         self.return_home_button = ttk.Button(home, text="返回起点", command=self.return_home, state="disabled")
         self.return_home_button.pack(side="left", padx=(0, 12))
         ttk.Label(home, textvariable=self.home_status, style="Caption.TLabel", wraplength=620).pack(side="left")
+        self._build_usb_monitor()
         panel = ttk.Frame(self, style="Panel.TFrame", padding=12)
         panel.pack(fill="x", pady=(14, 0))
         cols = ("slot", "serial", "link", "preview", "target", "actual", "axis", "pwm", "fault")
@@ -201,6 +208,105 @@ class OpenLoopPanel(ttk.Frame):
             var.trace_add("write", lambda *_: self.update_preview())
         self.preview, self.preview_error = None, ""
 
+    def _build_usb_monitor(self):
+        self.monitor_choices = {}
+        self.monitor_enabled = tk.BooleanVar(value=False)
+        self.monitor_board = tk.StringVar()
+        self.monitor_status = tk.StringVar(value="未启用")
+        self.monitor_current = tk.StringVar()
+        self.monitor_peaks = tk.StringVar()
+        frame = self.monitor_frame = ttk.Frame(self.action, style="Panel.TFrame")
+        frame.grid(row=6, column=0, columnspan=6, sticky="ew", pady=(8, 0))
+        frame.grid_remove()
+        frame.columnconfigure(3, weight=1)
+        self.monitor_toggle = ttk.Checkbutton(frame, text="USB 详细监测", variable=self.monitor_enabled,
+                                              command=self._configure_usb_monitor)
+        self.monitor_toggle.grid(row=0, column=0, sticky="w", padx=(0, 10))
+        self.monitor_picker = ttk.Combobox(frame, textvariable=self.monitor_board, state="readonly", width=22)
+        self.monitor_picker.grid(row=0, column=1, sticky="w", padx=(0, 8))
+        self.monitor_picker.bind("<<ComboboxSelected>>", self._configure_usb_monitor)
+        self.monitor_save = ttk.Button(frame, text="保存最近一次监测", command=self._save_usb_monitor,
+                                       state="disabled")
+        self.monitor_save.grid(row=0, column=2, sticky="w", padx=(0, 10))
+        ttk.Label(frame, textvariable=self.monitor_status, style="Caption.TLabel", wraplength=390).grid(
+            row=0, column=3, sticky="w")
+        self.monitor_readings = ttk.Frame(frame, style="Panel.TFrame")
+        self.monitor_readings.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(3, 0))
+        for variable in (self.monitor_current, self.monitor_peaks):
+            ttk.Label(self.monitor_readings, textvariable=variable, style="Caption.TLabel", wraplength=780).pack(anchor="w")
+        self.monitor_readings.grid_remove()
+
+    def _refresh_usb_monitor_boards(self):
+        selected = self.monitor_choices.get(self.monitor_board.get())
+        choices = {f"{row['slot']} 号 · {row['serial']}": row["serial"].upper()
+                   for row in self.settings.get("boards", ()) if row.get("serial")}
+        self.monitor_choices = choices
+        self.monitor_picker.configure(values=tuple(choices))
+        if not choices:
+            self.monitor_board.set("")
+            return
+        label = next((label for label, serial in choices.items() if serial == selected), None)
+        if label is None:
+            label = next((label for label in choices if label.startswith("2 号")), next(iter(choices)))
+        self.monitor_board.set(label)
+
+    def disable_usb_monitor(self, *, release=False):
+        self.monitor_enabled.set(False)
+        if release:
+            return self.app.usb_monitor.release()
+        self.app.usb_monitor.configure("")
+
+    def _configure_usb_monitor(self, _event=None):
+        serial = self.monitor_choices.get(self.monitor_board.get())
+        if (self.app.open_transport != "TCP" or self.app.closing or self.app.provisioning is not None
+                or not self.monitor_enabled.get() or not serial):
+            self.disable_usb_monitor()
+            return
+        self.app.usb_monitor.configure(serial, self.settings.get("firmware_repo"))
+
+    def _save_usb_monitor(self):
+        if not self.app.usb_monitor.save_latest():
+            self.app.notice.set("尚无可保存的联动监测数据")
+
+    def _paint_usb_monitor(self, motion):
+        if self.app.open_transport != "TCP":
+            self.monitor_frame.grid_remove()
+            return
+        self.monitor_frame.grid()
+        sample = self.app.usb_monitor.snapshot()
+        available = bool(self.monitor_choices and not self.app.closing and self.app.provisioning is None)
+        idle = available and not motion.get("busy")
+        self.monitor_toggle.state(("!disabled",) if idle or (available and self.monitor_enabled.get()) else ("disabled",))
+        self.monitor_picker.state(("!disabled",) if idle else ("disabled",))
+        self.monitor_save.state(("!disabled",) if idle and sample.get("last_success") else ("disabled",))
+        state = sample.get("state") or "off"
+        rate = sample.get("rate_hz")
+        status = [sample.get("message") or MONITOR_STATES.get(state, state)]
+        if isinstance(rate, (int, float)) and math.isfinite(rate) and rate > 0:
+            status.append(f"{rate:.1f} Hz")
+        self.monitor_status.set(" · ".join(status))
+        if not self.monitor_enabled.get():
+            self.monitor_readings.grid_remove()
+            return
+        self.monitor_readings.grid()
+        latest = sample.get("latest") or {}
+        peaks = sample.get("peaks") or {}
+
+        def values(data, *keys):
+            return "/".join(monitor_value(data.get(key)) for key in keys)
+
+        label = "实时" if state == "sampling" else "最近样本"
+        self.monitor_current.set(f"{label} · 母线 {values(latest, 'voltage_v')} V · {values(latest, 'ibus_a')} A"
+                                 f" · Ia/Ib/Ic {values(latest, 'ia_a', 'ib_a', 'ic_a')} A"
+                                 f" · Id/Iq {values(latest, 'id_a', 'iq_a')} A"
+                                 f" · 指令 {values(latest, 'id_command_a', 'iq_command_a')} A")
+        pwm = {True: "开启", False: "关闭"}.get(latest.get("pwm_enabled"), "—")
+        motor_error = latest.get("motor_error")
+        fault = f"0x{motor_error:X}" if isinstance(motor_error, int) else "—"
+        self.monitor_peaks.set(f"观测峰值 |Ia|/|Ib|/|Ic| {values(peaks, 'ia_a', 'ib_a', 'ic_a')} A"
+                               f" · |Id|/|Iq| {values(peaks, 'id_a', 'iq_a')} A"
+                               f" · 轴状态 {monitor_value(latest.get('axis_state'), 0)} · PWM {pwm} · 电机故障 {fault}")
+
     def load(self):
         try:
             read_boards(self.app.args.boards)
@@ -208,6 +314,7 @@ class OpenLoopPanel(ttk.Frame):
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
             self.settings = {}
             self.app.notice.set(f"读取板卡登记失败 · {error}")
+        self._refresh_usb_monitor_boards()
         self.update_preview()
 
     def update_preview(self):
@@ -303,6 +410,7 @@ class OpenLoopPanel(ttk.Frame):
         self.speed_field.state([input_state])
         self.settings_button.state(["disabled"] if sample.get("busy") or self.app.closing else ["!disabled"])
         self.export_button.state(["!disabled"] if self.record and self.record["sample"] else ["disabled"])
+        self._paint_usb_monitor(sample)
 
     def edit_settings(self):
         if self.app.link and self.app.link.snapshot().get("busy"):
