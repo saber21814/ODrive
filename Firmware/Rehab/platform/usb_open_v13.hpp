@@ -17,7 +17,7 @@ bool usb_open_eligible() {
 }
 
 bool usb_open_motion_allowed(uint32_t now) {
-    return usb_open.phase==UsbOpenPhase::Active && usb_open.config.finish_distance!=0 &&
+    return usb_open.phase==UsbOpenPhase::Active && (usb_open.continuous || usb_open.config.finish_distance!=0) &&
         hardware_ready() && bench_voltage_ok() &&
         uint32_t(now-usb_open.heartbeat_ms)<usb_open_watchdog_ms &&
         uint32_t(now-usb_open.dispatched_ms)<usb_open.duration_ms;
@@ -71,6 +71,10 @@ void usb_open_check_expiry_locked(uint32_t now) {
        (usb_open.phase==UsbOpenPhase::Active &&
         (uint32_t(axes[0].error_)&uint32_t(Axis::ERROR_WATCHDOG_TIMER_EXPIRED)))) {
         usb_open_finish_locked(BenchEnd::Heartbeat,FaultHeartbeat);
+    } else if(usb_open.continuous && usb_open.phase==UsbOpenPhase::Active &&
+              ((usb_open.stream.applied && cont_reached(now,usb_open.stream.expiry)) ||
+               (!usb_open.stream.applied && uint32_t(now-usb_open.execute_ms)>usb_open_late_ms))) {
+        usb_open_finish_locked(BenchEnd::Heartbeat,FaultHeartbeat);
     } else if(!hardware_ready() || !bench_voltage_ok()) {
         usb_open_finish_locked(BenchEnd::Fault,FaultPlatform);
     } else if(usb_open.phase==UsbOpenPhase::Active &&
@@ -84,6 +88,27 @@ void usb_open_guard() {
         const uint32_t now=HAL_GetTick();
         if(!usb_open.seen_armed)usb_open_sample_locked(now);
         usb_open_check_expiry_locked(now);
+        if(!usb_open.continuous || usb_open.phase!=UsbOpenPhase::Active)return;
+        auto& stream=usb_open.stream;
+        const auto applied=stream.applied;
+        if(!stream.apply(now)) {
+            usb_open_finish_locked(BenchEnd::Heartbeat,FaultHeartbeat);
+            return;
+        }
+        if(applied!=stream.applied) {
+            usb_open.heartbeat_ms=now;
+            axes[0].watchdog_feed();
+        }
+        if(!usb_open.seen_armed)return;
+        auto& controller=axes[0].open_loop_controller_;
+        const auto travelled=controller.total_distance_.any();
+        const auto velocity=controller.phase_vel_.any();
+        if(!travelled || !velocity || !std::isfinite(*velocity) || !stream.track(*travelled)) {
+            usb_open_finish_locked(BenchEnd::Deadline,FaultStopTimeout);
+            return;
+        }
+        if(float(uint32_t(now-usb_open.started_ms)) >= usb_open.config.ramp_time*1000.0f)
+            controller.target_vel_=cont_velocity_target(stream.target,*velocity);
     }
 }
 
@@ -91,7 +116,9 @@ void usb_open_dispatch_locked(uint32_t now) {
     // Unsigned subtraction handles HAL tick wrap.
     const uint32_t late=now-usb_open.execute_ms;
     if(late>=0x80000000u)return;
-    if(!usb_open.heartbeat_seen) {
+    if(!usb_open.heartbeat_seen ||
+       (usb_open.continuous && (usb_open.stream.pending.sequence!=1 ||
+                               usb_open.stream.pending.at!=usb_open.execute_ms))) {
         usb_open_finish_locked(BenchEnd::Heartbeat,FaultHeartbeat);
         return;
     }
@@ -104,7 +131,7 @@ void usb_open_dispatch_locked(uint32_t now) {
         usb_open_finish_locked(BenchEnd::Fault,FaultPlatform);
         return;
     }
-    if(usb_open.config.finish_distance==0) {
+    if(!usb_open.continuous && usb_open.config.finish_distance==0) {
         usb_open.started_ms=now;
         usb_open_finish_locked(BenchEnd::Complete);
         return;
@@ -136,7 +163,7 @@ void usb_open_update() {
         if(usb_open.phase==UsbOpenPhase::Active) {
             const auto distance=usb_open.config.finish_distance;
             const auto travelled=axes[0].open_loop_controller_.total_distance_.any();
-            const bool reached=usb_open.seen_armed && travelled && std::isfinite(*travelled) &&
+            const bool reached=!usb_open.continuous && usb_open.seen_armed && travelled && std::isfinite(*travelled) &&
                 (distance>0 ? *travelled>=distance : *travelled<=distance);
             usb_open_finish_locked(reached?BenchEnd::Complete:BenchEnd::Fault,reached?0u:uint32_t(FaultPlatform));
         }
@@ -168,7 +195,7 @@ Result usb_open_status(const wire::Frame& request,wire::Writer& reply) {
     return Result::Ok;
 }
 
-Result usb_open_prepare(unsigned port,const wire::Frame& request) {
+Result usb_open_prepare(unsigned port,const wire::Frame& request,bool continuous) {
     if(request.length!=28)return Result::InvalidConfig;
     const auto* p=request.payload;
     const uint32_t epoch=wire::u32(p),duration=wire::u32(p+24);
@@ -177,7 +204,19 @@ Result usb_open_prepare(unsigned port,const wire::Frame& request) {
     config.current=bench_real(p+16);config.ramp_time=bench_real(p+20);
     config.finish_on_distance=true;config.finish_on_vel=false;config.finish_on_enc_idx=false;
     if(!epoch || !duration || duration>bench_max_duration_ms)return Result::InvalidConfig;
-    if(config.finish_distance==0) {
+    const float budget=config.finish_distance, speed=config.vel;
+    if(continuous) {
+        const float current_ramp=config.current/config.ramp_time;
+        if(!(budget>0 && budget<=cont_max_path && speed>0 && speed<=cont_max_speed &&
+             config.accel>0 && config.accel<=cont_max_accel && config.current>0 &&
+             config.ramp_time>=0.01f && config.ramp_time<=2.0f &&
+             std::isfinite(current_ramp) && current_ramp>0 &&
+             duration<=cont_max_duration_ms && config.ramp_time*1000.0f+300.0f<float(duration)))
+            return Result::InvalidConfig;
+        config.finish_distance=0;
+        config.vel=0;
+        config.finish_on_distance=false;
+    } else if(config.finish_distance==0) {
         if(config.vel!=0 || config.accel!=0 || !std::isfinite(config.current) || config.current<0 ||
            !std::isfinite(config.ramp_time) || config.ramp_time<0)return Result::InvalidConfig;
     } else if(!bench_parameters_valid(config,duration))return Result::InvalidConfig;
@@ -192,6 +231,8 @@ Result usb_open_prepare(unsigned port,const wire::Frame& request) {
         usb_open.phase=UsbOpenPhase::Prepared;
         usb_open.epoch=epoch;usb_open.session=request.session;usb_open.port=port;usb_open.config=config;
         usb_open.duration_ms=duration;usb_open.prepared_ms=HAL_GetTick();
+        usb_open.continuous=continuous;
+        if(continuous) {usb_open.stream.budget=budget;usb_open.stream.speed=speed;}
         __atomic_store_n(&usb_open_session,request.session,__ATOMIC_RELEASE);
         return Result::Ok;
     }
@@ -201,8 +242,23 @@ Result usb_open_prepare(unsigned port,const wire::Frame& request) {
 Result usb_open_command(unsigned port,const wire::Frame& request,wire::Writer& reply) {
     const auto command=static_cast<wire::Command>(request.command);
     if(command==wire::Command::OpenStatus)return usb_open_status(request,reply);
-    if(command==wire::Command::OpenPrepare)return usb_open_prepare(port,request);
-    if(request.length!=(command==wire::Command::OpenStartAt?8u:4u))return Result::InvalidConfig;
+    if(command==wire::Command::OpenPrepare || command==wire::Command::OpenContinuousPrepare)
+        return usb_open_prepare(port,request,command==wire::Command::OpenContinuousPrepare);
+    if(command==wire::Command::OpenContinuousStatus) {
+        if(request.length)return Result::InvalidConfig;
+        CRITICAL_SECTION() {
+            usb_open_status(request,reply);
+            reply.word(cont_status_revision);reply.word(usb_open.continuous?usb_open.epoch:0);
+            reply.word(usb_open.stream.accepted);reply.word(usb_open.stream.applied);
+            reply.word(usb_open.stream.applied_at);reply.real(usb_open.stream.target);
+            reply.real(axes[0].open_loop_controller_.phase_vel_.any().value_or(0.f));
+            reply.real(usb_open.stream.path);
+        }
+        return Result::Ok;
+    }
+    const unsigned length=command==wire::Command::OpenContinuousVelocity?20u:
+        (command==wire::Command::OpenStartAt?8u:4u);
+    if(request.length!=length)return Result::InvalidConfig;
     CRITICAL_SECTION() {
         if(!bench_dispatch_current(port))return Result::Stale;
         if(!usb_open.epoch || usb_open.port!=port || usb_open.session!=request.session ||
@@ -213,7 +269,21 @@ Result usb_open_command(unsigned port,const wire::Frame& request,wire::Writer& r
             usb_open_finish_locked(BenchEnd::Stopped);
             return Result::Ok;
         }
+        if(command==wire::Command::OpenContinuousVelocity) {
+            if(!usb_open.continuous ||
+               (usb_open.phase!=UsbOpenPhase::Scheduled && usb_open.phase!=UsbOpenPhase::Active))
+                return Result::InvalidState;
+            const auto* p=request.payload;
+            const ContinuousCommand target{wire::u32(p+4),wire::u32(p+8),wire::u32(p+12),bench_real(p+16)};
+            if(usb_open.phase==UsbOpenPhase::Scheduled &&
+               (target.sequence!=1 || target.at!=usb_open.execute_ms ||
+                uint32_t(target.at-now)<usb_open_first_heartbeat_lead_ms))return Result::Stale;
+            if(!usb_open.stream.submit(target,now))return Result::Stale;
+            if(usb_open.phase==UsbOpenPhase::Scheduled)usb_open.heartbeat_seen=true;
+            return Result::Ok;
+        }
         if(command==wire::Command::OpenHeartbeat) {
+            if(usb_open.continuous)return Result::InvalidState;
             if(!usb_open_pending())return Result::Ok;
             if(usb_open.phase!=UsbOpenPhase::Scheduled && usb_open.phase!=UsbOpenPhase::Active)
                 return Result::InvalidState;

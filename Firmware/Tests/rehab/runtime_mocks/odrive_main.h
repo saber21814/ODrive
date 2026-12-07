@@ -147,7 +147,7 @@ struct Axis {
     Motor& motor_ = motors[0];
     Encoder& encoder_ = encoders[0];
     Controller& controller_ = controllers[0];
-    struct OpenLoopController { MockOutputPort<float> total_distance_; } open_loop_controller_;
+    struct OpenLoopController { MockOutputPort<float> total_distance_, phase_vel_; float target_vel_=0; } open_loop_controller_;
     std::array<AxisState,10> task_chain_{AXIS_STATE_IDLE};
     AxisState& current_state_ = task_chain_[0];
     AxisState requested_state_ = AXIS_STATE_UNDEFINED;

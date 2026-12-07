@@ -55,6 +55,66 @@ struct BenchRun {
     Axis::LockinConfig_t saved_lockin{};
 } bench;
 uint32_t bench_session=0;
+constexpr uint32_t cont_status_revision = 1;
+constexpr uint32_t cont_max_duration_ms = 5000;
+constexpr uint32_t cont_max_ttl_ms = 160;
+constexpr float cont_max_speed = 30.0f;
+constexpr float cont_max_accel = 10.0f;
+constexpr float cont_max_path = 25.0f;
+
+inline bool cont_reached(uint32_t now, uint32_t at) {
+    return uint32_t(now - at) < 0x80000000u;
+}
+
+// State is accessed from the safety task and the control ISR under the
+// existing platform critical section. A queued update never renews the lease.
+struct ContinuousCommand {
+    uint32_t sequence = 0, at = 0, ttl = 0;
+    float target = 0;
+};
+
+struct ContinuousRun {
+    float speed = 0, budget = 0, path = 0, previous = 0, target = 0;
+    uint32_t accepted = 0, applied = 0, applied_at = 0, expiry = 0;
+    ContinuousCommand pending{};
+
+    bool submit(ContinuousCommand command, uint32_t now) {
+        const auto lead = uint32_t(command.at - now);
+        if (pending.sequence || !command.sequence || command.sequence <= accepted ||
+            lead < 10 || lead > 180 || command.ttl < 80 || command.ttl > cont_max_ttl_ms ||
+            !std::isfinite(command.target) || std::fabs(command.target) > speed ||
+            (applied && cont_reached(command.at, expiry))) return false;
+        pending = command;
+        accepted = command.sequence;
+        return true;
+    }
+
+    bool apply(uint32_t now) {
+        if (applied && cont_reached(now, expiry)) return false;
+        if (!pending.sequence || !cont_reached(now, pending.at)) return true;
+        if (uint32_t(now - pending.at) > 10) return false;
+        applied = pending.sequence;
+        applied_at = now;
+        expiry = pending.at + pending.ttl;
+        target = pending.target;
+        pending = {};
+        return true;
+    }
+
+    bool track(float distance) {
+        if (!std::isfinite(distance)) return false;
+        path += std::fabs(distance - previous);
+        previous = distance;
+        return path < budget;
+    }
+};
+
+inline float cont_velocity_target(float target, float actual) {
+    // Tell the native acceleration limiter to land exactly at zero before
+    // requesting the opposite sign. The same phase integrator stays active.
+    return target * actual < 0.f ? 0.f : target;
+}
+
 enum class UsbOpenPhase : uint32_t { Idle, Prepared, Scheduled, Active, Complete, Stopped, Fault };
 struct UsbOpenRun {
     UsbOpenPhase phase=UsbOpenPhase::Idle;
@@ -64,6 +124,8 @@ struct UsbOpenRun {
     uint32_t dispatched_ms=0, heartbeat_ms=0, duration_ms=0;
     bool heartbeat_seen=false, seen_armed=false, configured=false, saved_watchdog=false;
     float travelled=0, saved_watchdog_timeout=0;
+    bool continuous=false;
+    ContinuousRun stream;
     Axis::LockinConfig_t config{}, saved_lockin{};
 } usb_open;
 uint32_t usb_open_session=0;
@@ -283,6 +345,8 @@ wire::Hooks hooks={nullptr,new_session,take_control,release_control,
            cmd!=uint16_t(wire::Command::BenchStatus) && cmd!=uint16_t(wire::Command::BenchHeartbeat) &&
            cmd!=uint16_t(wire::Command::PlatformStatus) && cmd!=uint16_t(wire::Command::PlatformSetpoint) &&
            cmd!=uint16_t(wire::Command::OpenStatus) && cmd!=uint16_t(wire::Command::OpenHeartbeat) &&
+           cmd!=uint16_t(wire::Command::OpenContinuousStatus) &&
+           !(cmd==uint16_t(wire::Command::OpenContinuousVelocity) && result==Result::Ok) &&
            cmd!=uint16_t(wire::Command::GetIdentity))log(cmd,uint32_t(result));},
     [](void*){trip(FaultStop);},begin_mutation,end_mutation,device_identity
 #if REHAB_BENCH_TCP
