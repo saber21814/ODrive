@@ -55,12 +55,25 @@ struct BenchRun {
     Axis::LockinConfig_t saved_lockin{};
 } bench;
 uint32_t bench_session=0;
-constexpr uint32_t cont_status_revision = 1;
-constexpr uint32_t cont_max_duration_ms = 5000;
-constexpr uint32_t cont_max_ttl_ms = 160;
+constexpr uint32_t cont_status_revision = 2;
+constexpr uint32_t cont_max_duration_ms = 300000;
+constexpr uint32_t cont_max_ttl_ms = 260;
+constexpr uint32_t cont_max_lead_ms = 240;
+constexpr uint32_t cont_watchdog_ms = 300;
 constexpr float cont_max_speed = 100.0f;
-constexpr float cont_max_accel = 10.0f;
-constexpr float cont_max_path = 25.0f;
+constexpr float cont_max_accel = 100.0f;
+constexpr float cont_max_path = 3000.0f;
+constexpr float cont_min_ramp_s = 0.01f;
+constexpr float cont_max_ramp_s = 2.0f;
+
+enum class ContStopReason : uint32_t {
+    None = 0,
+    PathBudget = 1,
+    Duration = 2,
+    Stopped = 3,
+    Heartbeat = 4,
+    Fault = 5,
+};
 
 inline bool cont_reached(uint32_t now, uint32_t at) {
     return uint32_t(now - at) < 0x80000000u;
@@ -76,12 +89,13 @@ struct ContinuousCommand {
 struct ContinuousRun {
     float speed = 0, budget = 0, path = 0, previous = 0, target = 0;
     uint32_t accepted = 0, applied = 0, applied_at = 0, expiry = 0;
+    ContStopReason stop_reason = ContStopReason::None;
     ContinuousCommand pending{};
 
     bool submit(ContinuousCommand command, uint32_t now) {
         const auto lead = uint32_t(command.at - now);
         if (pending.sequence || !command.sequence || command.sequence <= accepted ||
-            lead < 10 || lead > 180 || command.ttl < 80 || command.ttl > cont_max_ttl_ms ||
+            lead < 10 || lead > cont_max_lead_ms || command.ttl < 80 || command.ttl > cont_max_ttl_ms ||
             !std::isfinite(command.target) || std::fabs(command.target) > speed ||
             (applied && cont_reached(command.at, expiry))) return false;
         pending = command;
@@ -129,6 +143,8 @@ struct UsbOpenRun {
     Axis::LockinConfig_t config{}, saved_lockin{};
 } usb_open;
 uint32_t usb_open_session=0;
+float cont_last_phase=0.0f;
+bool cont_last_phase_valid=false;
 enum class StewartPhase : uint32_t { Idle, Prepared, Enabled, Stopping, Fault };
 struct StewartCalibration {
     float reference_mm=0, reference_turns=0, mm_per_turn=0;
@@ -453,6 +469,10 @@ void early_init() {
     axes[0].config_.startup_encoder_offset_calibration=false;
     axes[0].config_.startup_homing=false;
     axes[0].config_.startup_closed_loop_control=false;
+#if REHAB_BENCH_TCP
+    cont_last_phase=0.0f;
+    cont_last_phase_valid=false;
+#endif
 #if REHAB_ENABLE_NETWORK
     active_network_slot=odrv.user_config_loaded_ ? config_manager.network_slot(serial_number) : 0;
     if (active_network_slot) {
@@ -604,8 +624,10 @@ void disconnected(unsigned port) {
 #endif
     __atomic_fetch_or(&disconnect_bits,1u<<port,__ATOMIC_RELEASE);
 #if REHAB_BENCH_TCP
-    if(usb_open_owned() && usb_open.port==port)
+    if(usb_open_owned() && usb_open.port==port) {
+        if(usb_open.continuous)usb_open.stream.stop_reason=ContStopReason::Heartbeat;
         usb_open_finish_locked(BenchEnd::Disconnect,FaultHeartbeat);
+    }
     if(port==bench_port && bench.phase==BenchPhase::Active) {
         bench_stop_locked(BenchEnd::Disconnect,FaultHeartbeat);
     }

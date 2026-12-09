@@ -16,10 +16,14 @@ bool usb_open_eligible() {
         std::isfinite(motors[0].config_.current_lim) && motors[0].config_.current_lim>0;
 }
 
+uint32_t usb_open_effective_watchdog_ms() {
+    return usb_open.continuous ? cont_watchdog_ms : usb_open_watchdog_ms;
+}
+
 bool usb_open_motion_allowed(uint32_t now) {
     return usb_open.phase==UsbOpenPhase::Active && (usb_open.continuous || usb_open.config.finish_distance!=0) &&
         hardware_ready() && bench_voltage_ok() &&
-        uint32_t(now-usb_open.heartbeat_ms)<usb_open_watchdog_ms &&
+        uint32_t(now-usb_open.heartbeat_ms)<usb_open_effective_watchdog_ms() &&
         uint32_t(now-usb_open.dispatched_ms)<usb_open.duration_ms;
 }
 
@@ -28,16 +32,28 @@ void usb_open_sample_locked(uint32_t now) {
     if(!usb_open.seen_armed && motors[0].is_armed_ && axes[0].current_state_==Axis::AXIS_STATE_LOCKIN_SPIN) {
         usb_open.seen_armed=true;
         usb_open.started_ms=now;
+        if(usb_open.continuous && cont_last_phase_valid && std::isfinite(cont_last_phase)) {
+            axes[0].open_loop_controller_.phase_=cont_last_phase;
+        }
     }
     if(usb_open.seen_armed) {
         const auto value=axes[0].open_loop_controller_.total_distance_.any();
         if(value && std::isfinite(*value))usb_open.travelled=*value;
+        if(usb_open.continuous) {
+            const auto phase=axes[0].open_loop_controller_.phase_.any();
+            if(phase && std::isfinite(*phase)) {
+                cont_last_phase=*phase;
+                cont_last_phase_valid=true;
+            }
+        }
     }
 }
 
 void usb_open_mark_fault_locked() {
     if(!usb_open_pending())return;
     usb_open_sample_locked(HAL_GetTick());
+    if(usb_open.continuous && usb_open.stream.stop_reason==ContStopReason::None)
+        usb_open.stream.stop_reason=ContStopReason::Fault;
     usb_open.phase=UsbOpenPhase::Fault;
     usb_open.outcome=BenchEnd::Fault;
 }
@@ -50,7 +66,7 @@ void usb_open_finish_locked(BenchEnd outcome,uint32_t fault=0) {
         outcome==BenchEnd::Stopped?UsbOpenPhase::Stopped:UsbOpenPhase::Fault;
     if(fault) {
         trip(fault);
-    } else if(outcome!=BenchEnd::Complete) {
+    } else if(outcome!=BenchEnd::Complete || !quiescent_axis()) {
         ++fault_generation;
         command_boundary();
         if(!quiescent_axis()) {
@@ -67,19 +83,27 @@ void usb_open_check_expiry_locked(uint32_t now) {
             usb_open_finish_locked(BenchEnd::Deadline);
         return;
     }
-    if(uint32_t(now-usb_open.heartbeat_ms)>=usb_open_watchdog_ms ||
+    if(uint32_t(now-usb_open.heartbeat_ms)>=usb_open_effective_watchdog_ms() ||
        (usb_open.phase==UsbOpenPhase::Active &&
         (uint32_t(axes[0].error_)&uint32_t(Axis::ERROR_WATCHDOG_TIMER_EXPIRED)))) {
+        if(usb_open.continuous)usb_open.stream.stop_reason=ContStopReason::Heartbeat;
         usb_open_finish_locked(BenchEnd::Heartbeat,FaultHeartbeat);
     } else if(usb_open.continuous && usb_open.phase==UsbOpenPhase::Active &&
               ((usb_open.stream.applied && cont_reached(now,usb_open.stream.expiry)) ||
                (!usb_open.stream.applied && uint32_t(now-usb_open.execute_ms)>usb_open_late_ms))) {
+        usb_open.stream.stop_reason=ContStopReason::Heartbeat;
         usb_open_finish_locked(BenchEnd::Heartbeat,FaultHeartbeat);
     } else if(!hardware_ready() || !bench_voltage_ok()) {
+        if(usb_open.continuous)usb_open.stream.stop_reason=ContStopReason::Fault;
         usb_open_finish_locked(BenchEnd::Fault,FaultPlatform);
     } else if(usb_open.phase==UsbOpenPhase::Active &&
               uint32_t(now-usb_open.dispatched_ms)>=usb_open.duration_ms) {
-        usb_open_finish_locked(BenchEnd::Deadline,FaultStopTimeout);
+        if(usb_open.continuous) {
+            usb_open.stream.stop_reason=ContStopReason::Duration;
+            usb_open_finish_locked(BenchEnd::Complete,0);
+        } else {
+            usb_open_finish_locked(BenchEnd::Deadline,FaultStopTimeout);
+        }
     }
 }
 
@@ -92,6 +116,7 @@ void usb_open_guard() {
         auto& stream=usb_open.stream;
         const auto applied=stream.applied;
         if(!stream.apply(now)) {
+            stream.stop_reason=ContStopReason::Heartbeat;
             usb_open_finish_locked(BenchEnd::Heartbeat,FaultHeartbeat);
             return;
         }
@@ -103,8 +128,14 @@ void usb_open_guard() {
         auto& controller=axes[0].open_loop_controller_;
         const auto travelled=controller.total_distance_.any();
         const auto velocity=controller.phase_vel_.any();
-        if(!travelled || !velocity || !std::isfinite(*velocity) || !stream.track(*travelled)) {
-            usb_open_finish_locked(BenchEnd::Deadline,FaultStopTimeout);
+        if(!travelled || !velocity || !std::isfinite(*travelled) || !std::isfinite(*velocity)) {
+            stream.stop_reason=ContStopReason::Fault;
+            usb_open_finish_locked(BenchEnd::Fault,FaultPlatform);
+            return;
+        }
+        if(!stream.track(*travelled)) {
+            stream.stop_reason=ContStopReason::PathBudget;
+            usb_open_finish_locked(BenchEnd::Complete,0);
             return;
         }
         if(float(uint32_t(now-usb_open.started_ms)) >= usb_open.config.ramp_time*1000.0f)
@@ -143,7 +174,9 @@ void usb_open_dispatch_locked(uint32_t now) {
     usb_open.saved_watchdog_timeout=a.config_.watchdog_timeout;
     usb_open.config.ramp_distance=usb_open.saved_lockin.ramp_distance;
     a.config_.general_lockin=usb_open.config;
-    a.config_.watchdog_timeout=usb_open_watchdog_ms/1000.0f;
+    a.open_loop_controller_.initial_phase_=
+        (usb_open.continuous && cont_last_phase_valid && std::isfinite(cont_last_phase)) ? cont_last_phase : 0.0f;
+    a.config_.watchdog_timeout=usb_open_effective_watchdog_ms()/1000.0f;
     a.watchdog_feed();
     a.config_.enable_watchdog=true;
     usb_open.configured=true;
@@ -171,6 +204,7 @@ void usb_open_update() {
         if(usb_open.configured) {
             auto& a=axes[0];
             a.config_.general_lockin=usb_open.saved_lockin;
+            a.open_loop_controller_.initial_phase_=0.0f;
             a.config_.watchdog_timeout=usb_open.saved_watchdog_timeout;
             if(usb_open.saved_watchdog)a.watchdog_feed();
             a.config_.enable_watchdog=usb_open.saved_watchdog;
@@ -209,7 +243,7 @@ Result usb_open_prepare(unsigned port,const wire::Frame& request,bool continuous
         const float current_ramp=config.current/config.ramp_time;
         if(!(budget>0 && budget<=cont_max_path && speed>0 && speed<=cont_max_speed &&
              config.accel>0 && config.accel<=cont_max_accel && config.current>0 &&
-             config.ramp_time>=0.01f && config.ramp_time<=2.0f &&
+             config.ramp_time>=cont_min_ramp_s && config.ramp_time<=cont_max_ramp_s &&
              std::isfinite(current_ramp) && current_ramp>0 &&
              duration<=cont_max_duration_ms && config.ramp_time*1000.0f+300.0f<float(duration)))
             return Result::InvalidConfig;
@@ -253,6 +287,13 @@ Result usb_open_command(unsigned port,const wire::Frame& request,wire::Writer& r
             reply.word(usb_open.stream.applied_at);reply.real(usb_open.stream.target);
             reply.real(axes[0].open_loop_controller_.phase_vel_.any().value_or(0.f));
             reply.real(usb_open.stream.path);
+            reply.word(uint32_t(usb_open.stream.stop_reason));
+            reply.word(cont_max_duration_ms);
+            reply.real(cont_max_speed);
+            reply.real(cont_max_accel);
+            reply.real(cont_max_path);
+            reply.real(cont_min_ramp_s);
+            reply.real(cont_max_ramp_s);
         }
         return Result::Ok;
     }
@@ -266,6 +307,7 @@ Result usb_open_command(unsigned port,const wire::Frame& request,wire::Writer& r
         const uint32_t now=HAL_GetTick();
         usb_open_check_expiry_locked(now);
         if(command==wire::Command::OpenStop) {
+            if(usb_open.continuous && usb_open_pending())usb_open.stream.stop_reason=ContStopReason::Stopped;
             usb_open_finish_locked(BenchEnd::Stopped);
             return Result::Ok;
         }

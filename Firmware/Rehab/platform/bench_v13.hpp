@@ -191,10 +191,10 @@ Result bench_stop(const wire::Frame& request) {
     return Result::Ok;
 }
 
-Result bench_clear(const wire::Frame& request) {
+Result bench_clear(unsigned port,const wire::Frame& request) {
     if(request.length)return Result::InvalidConfig;
     CRITICAL_SECTION() {
-        if(!bench_dispatch_current())return Result::Stale;
+        if(!bench_dispatch_current(port))return Result::Stale;
         if(bench_owned() || stewart_owned() || usb_open_owned() || owner_session || native_writers || !quiescent_axis())return Result::Busy;
         if(stop_asserted() || !board_access::gate_ready() || !bench_voltage_ok())return Result::Inhibited;
         // Native clear includes the existing brake-arm and platform-clear paths.
@@ -239,13 +239,14 @@ bool bench_session_active(void*,unsigned port,uint32_t session) {
 }
 
 Result bench_command(void*,unsigned port,const wire::Frame& request,wire::Writer& reply) {
+    const auto cmd=static_cast<wire::Command>(request.command);
+    if(cmd==wire::Command::BenchStatus)return platform_transport(port)?bench_status(request,reply):Result::Unsupported;
+    if(cmd==wire::Command::BenchClearFaults)return platform_transport(port)?bench_clear(port,request):Result::Unsupported;
     if(port!=bench_port)return Result::Unsupported;
-    switch(static_cast<wire::Command>(request.command)) {
-        case wire::Command::BenchStatus:return bench_status(request,reply);
+    switch(cmd) {
         case wire::Command::BenchStart:return bench_start(request,reply);
         case wire::Command::BenchHeartbeat:return bench_heartbeat(request);
         case wire::Command::BenchStop:return bench_stop(request);
-        case wire::Command::BenchClearFaults:return bench_clear(request);
         default:return Result::Unsupported;
     }
 }

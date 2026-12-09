@@ -252,7 +252,8 @@ static void bench_start_finish_and_stop() {
     CHECK(rw::u32(status.payload+8)==6 && rw::u32(status.payload+24)==UINT32_MAX);
     CHECK(rw::u32(status.payload+76)==0 && rw::u32(status.payload+80)==8);
     motors[0].error_=0;
-    CHECK(result_code(request(rw::Command::BenchStatus))==uint32_t(Result::Unsupported));
+    CHECK(result_code(request(rw::Command::BenchStatus))==0);
+    CHECK(result_code(request(rw::Command::BenchStart))==uint32_t(Result::Unsupported));
     CHECK(result_code(request(rw::Command::BenchStop,2,tcp))==0);
     for(const auto& data : {bench_payload(5,-5),bench_payload(451,5),
             bench_payload(5,6001),bench_payload(5,5,500),bench_payload(NAN,5)}) {
@@ -389,7 +390,8 @@ static void stewart_position_group(unsigned owner) {
     CHECK(uart.size()==1 && uart[0].session);
     CHECK(result_code(request(status_cmd,1,uart[0].session))==uint32_t(Result::Unsupported));
     CHECK(result_code(request(prepare_cmd,1,uart[0].session,prepare,32))==uint32_t(Result::Unsupported));
-    CHECK(result_code(request(rw::Command::BenchStatus))==uint32_t(Result::Unsupported));
+    CHECK(result_code(request(rw::Command::BenchStatus))==0);
+    CHECK(result_code(request(rw::Command::BenchStart))==uint32_t(Result::Unsupported));
     CHECK(result_code(request(prepare_cmd,owner,owner_session,prepare,32))==uint32_t(Result::Inhibited));
     a.homing_.is_homed=true;
     a.max_endstop_.active=true;
@@ -787,7 +789,7 @@ static void continuous_one_ramp_reverse_and_ttl() {
     auto& loop=axis.open_loop_controller_;
     loop.target_vel_=0;
     arm_bench();
-    CHECK(axis.config_.enable_watchdog && axis.config_.watchdog_timeout==.2f);
+    CHECK(axis.config_.enable_watchdog && axis.config_.watchdog_timeout==.3f);
     CHECK(axis.config_.general_lockin.vel==0 && !axis.config_.general_lockin.finish_on_distance);
     CHECK(loop.target_vel_==0 && rp::usb_open.stream.applied==1);
     mock_now_ms=due+21;rp::fast_guard();
@@ -797,7 +799,7 @@ static void continuous_one_ramp_reverse_and_ttl() {
     CHECK(continuous_target(epoch+1,2,due+90,-4,2,tcp)==uint32_t(Result::NotOwner));
     CHECK(continuous_target(epoch,2,due+90,11,2,tcp)==uint32_t(Result::Stale));
     CHECK(continuous_target(epoch,2,due+90,NAN,2,tcp)==uint32_t(Result::Stale));
-    CHECK(continuous_target(epoch,2,due+90,-4,2,tcp,161)==uint32_t(Result::Stale));
+    CHECK(continuous_target(epoch,2,due+90,-4,2,tcp,261)==uint32_t(Result::Stale));
     CHECK(continuous_target(epoch,2,mock_now_ms+9,-4,2,tcp)==uint32_t(Result::Stale));
     const auto feed=axis.watchdog_feeds;
     CHECK(continuous_target(epoch,2,due+90,-4,2,tcp)==0);
@@ -813,9 +815,13 @@ static void continuous_one_ramp_reverse_and_ttl() {
     CHECK(continuous_target(epoch,1,due+130,1,2,tcp)==uint32_t(Result::Stale));
     CHECK(continuous_target(epoch,2,due+130,1,2,tcp)==uint32_t(Result::Stale));
     auto status=request(rw::Command::OpenContinuousStatus,2,tcp);
-    CHECK(status.length==80 && rw::u32(status.payload+48)==1 && rw::u32(status.payload+52)==epoch);
+    CHECK(status.length==108 && rw::u32(status.payload+48)==2 && rw::u32(status.payload+52)==epoch);
     CHECK(rw::u32(status.payload+56)==2 && rw::u32(status.payload+60)==2);
     CHECK(rw::u32(status.payload+64)==due+90 && rp::bench_real(status.payload+68)==-4.f);
+    CHECK(rw::u32(status.payload+80)==0 && rw::u32(status.payload+84)==300000);
+    CHECK(rp::bench_real(status.payload+88)==100.f && rp::bench_real(status.payload+92)==100.f);
+    CHECK(rp::bench_real(status.payload+96)==3000.f && rp::bench_real(status.payload+100)==.01f);
+    CHECK(rp::bench_real(status.payload+104)==2.f);
     CHECK(continuous_target(epoch,3,due+250,1,2,tcp)==uint32_t(Result::Stale));
     mock_now_ms=due+249;rp::fast_guard();CHECK(motors[0].is_armed_);
     ++mock_now_ms;rp::fast_guard();CHECK(!motors[0].is_armed_ && (rp::latched&rehab::FaultHeartbeat));
@@ -876,21 +882,41 @@ static void continuous_budgets_and_disconnect() {
     constexpr uint32_t epoch=814;
     boot_bench();continuous_start(epoch);arm_bench();
     auto& loop=axes[0].open_loop_controller_;
+    loop.phase_=1.25f;
     loop.total_distance_=6.f;rp::fast_guard();CHECK(motors[0].is_armed_);
     loop.total_distance_=1.f;rp::fast_guard();
-    CHECK(!motors[0].is_armed_ && rp::usb_open.outcome==rp::BenchEnd::Deadline &&
+    CHECK(!motors[0].is_armed_ && axes[0].requested_state_==Axis::AXIS_STATE_IDLE);
+    CHECK(!rp::latched && rp::usb_open.phase==rp::UsbOpenPhase::Complete &&
+          rp::usb_open.outcome==rp::BenchEnd::Complete &&
+          rp::usb_open.stream.stop_reason==rp::ContStopReason::PathBudget &&
           rp::usb_open.stream.path==11.f);
+    idle_native();rp::usb_open_update();
+    CHECK(!rp::usb_open_owned() && axes[0].open_loop_controller_.initial_phase_==0.f);
 
-    boot_bench();const auto due=continuous_start(epoch);arm_bench();
+    const auto due=continuous_start(epoch+1);
+    CHECK(axes[0].open_loop_controller_.initial_phase_==1.25f);
+    loop.phase_=0.f;
+    arm_bench();
+    CHECK(loop.phase_.any().value_or(0.f)==1.25f);
     mock_now_ms=due+1200;
     rp::usb_open.heartbeat_ms=mock_now_ms; // isolate duration from the independently tested command TTL
     rp::usb_open.stream.expiry=due+1500;
     rp::fast_guard();CHECK(motors[0].is_armed_);
     mock_now_ms=due+1300;rp::fast_guard();
-    CHECK(!motors[0].is_armed_ && rp::usb_open.outcome==rp::BenchEnd::Deadline);
+    CHECK(!motors[0].is_armed_ && axes[0].requested_state_==Axis::AXIS_STATE_IDLE);
+    CHECK(!rp::latched && rp::usb_open.phase==rp::UsbOpenPhase::Complete &&
+          rp::usb_open.outcome==rp::BenchEnd::Complete &&
+          rp::usb_open.stream.stop_reason==rp::ContStopReason::Duration);
+    idle_native();rp::usb_open_update();CHECK(!rp::usb_open_owned());
 
     boot_bench();continuous_start(epoch);arm_bench();
     rp::disconnected(0);CHECK(!motors[0].is_armed_ && rp::usb_open.outcome==rp::BenchEnd::Disconnect);
+    CHECK((rp::latched&rehab::FaultHeartbeat) && rp::usb_open.stream.stop_reason==rp::ContStopReason::Heartbeat);
+    idle_native();rp::usb_open_update();rp::service_transports();
+    ++mock_rng.DR;submit(0,rw::Command::Hello);auto hello=replies(0);CHECK(hello.size()==1);session=hello[0].session;
+    CHECK(result_code(request(rw::Command::BenchStatus,0))==0);
+    CHECK(result_code(request(rw::Command::BenchClearFaults,0))==0 && !rp::latched);
+    CHECK(result_code(request(rw::Command::BenchStart,0))==uint32_t(Result::Unsupported));
 }
 
 int main(){try{
