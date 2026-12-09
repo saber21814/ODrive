@@ -14,13 +14,12 @@ from uuid import uuid4
 
 from fault_history import rod_reason
 from fault_readback import read_tcp_fault, read_usb_faults
+from open_loop_contract import (IDLE, MAX_MOVE_MS, MAX_MOVE_RAD, MAX_MOVE_SPEED, QUIESCENT_PHASES,
+                                SINGLE_BACKGROUND_MAX_AGE, SINGLE_PEER_POLL_PERIOD, SYNC_MAX_AGE,
+                                OpenPhase, connection_signature, now_s, still_readback)
 from platform_link import Board, clock_ms, read_boards
 from rh_transport import Command, CommandRejected, EthernetClient, ProtocolError, RhSession, board_address
 from usb_link import DIAGNOSTICS, SCAN_PERIOD, UsbClient, UsbDirectory, usb_drivers
-
-
-# Python 3.12 on Windows reports monotonic() on a 15.625 ms tick.
-now_s = time.perf_counter
 
 
 class OpenCommand(IntEnum):
@@ -31,21 +30,10 @@ class OpenCommand(IntEnum):
     STOP = 43
 
 
-class OpenPhase(IntEnum):
-    IDLE = 0
-    PREPARED = 1
-    SCHEDULED = 2
-    ACTIVE = 3
-    COMPLETE = 4
-    STOPPED = 5
-    FAULT = 6
-
-
 STATUS = struct.Struct("<9I2f")
 PREPARE = struct.Struct("<I5fI")
 START_AT = struct.Struct("<II")
 EPOCH = struct.Struct("<I")
-IDLE = 1
 COMPLETE = 1
 HEARTBEAT_PERIOD = 0.050
 # TCP on the CH394 measured up to 25 ms per request. Leave space for
@@ -55,13 +43,8 @@ START_LEAD = 0.150
 START_RESERVE = 0.070
 FIRST_HEARTBEAT_RESERVE = 0.035
 MAX_RTT = 0.030
-SYNC_MAX_AGE = 0.250
-MAX_MOVE_MS = 1_350_000
-MAX_MOVE_RAD = 6000
-MAX_MOVE_SPEED = 450
 BACKGROUND_TIMEOUT = 0.080
 IO_ERRORS = (OSError, ProtocolError, CommandRejected)
-QUIESCENT_PHASES = (OpenPhase.IDLE, OpenPhase.COMPLETE, OpenPhase.STOPPED, OpenPhase.FAULT)
 
 
 class OpenStatusClient:
@@ -170,7 +153,8 @@ class OpenChannel:
                     port=self.client.endpoint if self.client.transport == "网口" else "",
                     eligible=False, armed=None, quiescent=False, axis_state=None, fault=fault, phase=0,
                     epoch=0, tick=None, platform_fault=None, started_tick=None,
-                    target_rad=None, travelled_rad=None, outcome=0)
+                    target_rad=None, travelled_rad=None, outcome=0,
+                    read_at_s=None, connection_generation=self.connection_generation)
 
     def poll(self, reconnect, deadline):
         if not self.board.serial or (reconnect and now_s() < self.retry_at):
@@ -205,7 +189,7 @@ class OpenChannel:
                            armed=bool(flags & 1), eligible=bool(flags & 2), quiescent=bool(flags & 4),
                            target_rad=target, travelled_rad=travelled)
             row.update(connected=True, transport_detail=self.client.detail, port=self.client.endpoint,
-                       connection_generation=self.connection_generation)
+                       read_at_s=after, connection_generation=self.connection_generation)
             self.updated, self.view = after, row
             self.last_status = row
         except IO_ERRORS as exc:
@@ -222,9 +206,7 @@ class OpenChannel:
         self.client.request(command, payload=payload, deadline=deadline)
 
     def is_still(self, after):
-        row = self.view
-        return (self.updated > after and row["connected"] and row["phase"] in QUIESCENT_PHASES
-                and row["axis_state"] == IDLE and row["quiescent"] and row["armed"] is False)
+        return self.updated > after and still_readback(self.view)
 
     def can_start(self, now):
         return (self.is_still(now - SYNC_MAX_AGE) and self.view["eligible"] and not self.view["fault"]
@@ -262,6 +244,8 @@ class OpenLoopLink:
         self.job_active = False
         self.job_id = None
         self.run_serial = ""
+        self.guard_single_surroundings = False
+        self.job_connections = None
         self.job_epoch = None
         self.single_result = None
         self.wanted_single = ""
@@ -361,16 +345,16 @@ class OpenLoopLink:
         self.wake.set()
         return True
 
-    def run_single(self, serial, row, duration_ms):
+    def run_single(self, serial, row, duration_ms, *, check_surroundings=False, guard=None):
         rows = self._validate((row,), 1, duration_ms, "单杆")
         serial = serial.upper()
         if not serial:
             return None
-        return self._queue(rows, duration_ms, serial)
+        return self._queue(rows, duration_ms, serial, check_surroundings=check_surroundings, guard=guard)
 
-    def run(self, rows, duration_ms, *, action="", direction=""):
+    def run(self, rows, duration_ms, *, action="", direction="", guard=None):
         rows = self._validate(rows, 6, duration_ms, "六路")
-        return self._queue(rows, duration_ms, "", action=action, direction=direction) is not None
+        return self._queue(rows, duration_ms, "", action=action, direction=direction, guard=guard) is not None
 
     @staticmethod
     def _motion_boundary(boards):
@@ -399,9 +383,11 @@ class OpenLoopLink:
         else:
             self.home_boundary = current
 
-    def mark_home(self):
+    def mark_home(self, *, guard=None):
         with self.lock:
             if not self.view["ready"] or self.cancel.is_set() or self.shutdown.is_set():
+                return False
+            if guard is not None and not guard.matches(self.view):
                 return False
             boundary = self._motion_boundary(self.view["boards"])
             if boundary is None:
@@ -414,21 +400,37 @@ class OpenLoopLink:
         self.wake.set()
         return True
 
-    def return_home(self):
-        return self._queue(None, None, "", action="返回起点", returning=True) is not None
+    def return_home(self, *, guard=None):
+        return self._queue(None, None, "", action="返回起点", returning=True, guard=guard) is not None
 
-    def _queue(self, rows, duration_ms, serial, *, action="", direction="", returning=False):
+    @staticmethod
+    def _unsafe_neighbours(boards, serial, now, max_age):
+        return [(row["slot"], row["fault"] or "未确认待机且 PWM 关闭")
+                for row in boards if row["serial"] and row["serial"] != serial
+                and (row["fault"] or not still_readback(row)
+                     or (row["phase"] == OpenPhase.FAULT and row["eligible"] is not True)
+                     or row["read_at_s"] is None or now - row["read_at_s"] > max_age)]
+
+    def _queue(self, rows, duration_ms, serial, *, action="", direction="", returning=False,
+               check_surroundings=False, guard=None):
         with self.lock:
             ready = (self.view["single_ready"] and self.wanted_single == serial) if serial else self.view["ready"]
             if not ready or self.view["busy"] or self.cancel.is_set() or self.shutdown.is_set():
                 return None
+            if guard is not None and not guard.matches(self.view):
+                return None
             if returning and (self.home_boundary is None or not self.home_moves):
+                return None
+            if check_surroundings and self._unsafe_neighbours(
+                    self.view["boards"], serial, now_s(), SYNC_MAX_AGE):
                 return None
             if serial:
                 self._forget_home("已请求单杆移动，请核对实际位置后重新设为起点")
             self.returning = returning
             self.job_id = (self.job_id or 0) + 1
             self.run_serial = serial
+            self.guard_single_surroundings = check_surroundings
+            self.job_connections = guard.connections if guard is not None else None
             self.job_active = True
             self.pending = rows, duration_ms
             self.job_context = {"action": action or ("单杆调试" if serial else "六路联动"),
@@ -439,7 +441,7 @@ class OpenLoopLink:
             self.view.update(single_clear_ready=False, clear_notice="", ready=False, single_ready=False, busy=True, run_serial=serial, job_id=self.job_id,
                              single_result=None, state="preparing", reason="等待启动确认", returning=returning,
                              home_marked=self.home_boundary is not None, home_steps=len(self.home_moves),
-                             home_notice=self.home_notice)
+                             home_notice=self.home_notice, home_faulted=self.home_faulted)
             job_id = self.job_id
         self.wake.set()
         return job_id
@@ -566,6 +568,18 @@ class OpenLoopLink:
                              travelled_rad=row["travelled_rad"] if same_run else None,
                              faults={"platform": row["platform_fault"]} if same_run else {},
                              details=details))
+        # A guarded single move may be cancelled by a read-only neighbour.
+        # Keep its evidence separate from the commanded rod's stop readback.
+        for channel in self.channels:
+            slot = channel.board.slot
+            if channel not in channels and slot in problems:
+                row = channel.view.copy()
+                details = {"before_stop": row}
+                if not row["connected"] and channel.last_status is not None:
+                    details["last_connected_status"] = channel.last_status.copy()
+                rods.append(dict(slot=slot, serial=channel.board.serial, role="first_reported",
+                                 reason=problems[slot], command={}, travelled_rad=None,
+                                 faults={"platform": row["platform_fault"]}, details=details))
         return dict(id=uuid4().hex, timestamp=datetime.now().astimezone().isoformat(timespec="milliseconds"),
                     kind="single" if self.run_serial else "group", transport="TCP" if self.ethernet else "USB",
                     batch=self.job_epoch, duration_ms=duration_ms, reason=str(fault), stage=fault.stage,
@@ -712,10 +726,17 @@ class OpenLoopLink:
                                 first_reported_slots=tuple(rod["slot"] for rod in event["rods"]
                                                            if rod["role"] == "first_reported"))
 
+    def _input_connections_match(self):
+        return (self.job_connections is None
+                or self.job_connections == connection_signature(ch.view for ch in self.channels))
+
     def _execute_job(self, rows, duration_ms, channels, label):
         self.job_epoch = None
         self.job_may_move = False
-        self._poll(channels, True)
+        self._poll(self.channels if self.guard_single_surroundings else channels, True)
+        if not self._input_connections_match():
+            self.state = "stopped"
+            return "板卡连接已变化，启动已取消"
         if not self.run_serial:
             with self.lock:
                 self._refresh_home([ch.view for ch in channels])
@@ -725,19 +746,22 @@ class OpenLoopLink:
         if self.cancel.is_set():
             self.state = "stopped"
             return "启动已取消"
-        if not self._ready(channels):
+        surroundings = self._unsafe_neighbours(
+            (ch.view for ch in self.channels), self.run_serial, now_s(), SYNC_MAX_AGE
+        ) if self.guard_single_surroundings else []
+        if not self._ready(channels) or surroundings:
             self.state = "fault"
-            reason = f"{label}板卡状态或时钟校准已变化"
+            reason = "其他已登记杆状态异常" if surroundings else f"{label}板卡状态或时钟校准已变化"
             if self.fault_history is not None:
                 problems = [(ch.board.slot, ch.view["fault"] or "板卡未就绪")
                             for ch in channels if not ch.can_start(now_s())]
-                event = self._new_fault_event(GroupFault(reason, problems), rows, duration_ms, channels)
+                event = self._new_fault_event(GroupFault(reason, problems + surroundings), rows, duration_ms, channels)
                 self._monitor_fault(event)
                 confirmed = all(ch.is_still(now_s() - SYNC_MAX_AGE) for ch in channels)
                 self._monitor_event("stop", stop_readback_s=now_s(), stop_confirmed=confirmed)
                 self._record_fault(event, channels, confirmed=confirmed)
                 return self._fault_summary(event, reason)
-            return reason
+            return str(GroupFault(reason, surroundings))
         epoch = self.job_epoch = secrets.randbelow(0xFFFFFFFF) + 1
         group = [(ch, EPOCH.pack(epoch)) for ch in channels]
         self.state = "preparing"
@@ -914,12 +938,18 @@ class OpenLoopLink:
                       or not channel.is_still(now)):
                     problems.append((channel.board.slot, "板端提前结束或停机未确认"))
             self._require(problems, "运行故障")
+            if self.guard_single_surroundings:
+                self._require(self._unsafe_neighbours(
+                    (ch.view for ch in self.channels), self.run_serial, now_s(), SINGLE_BACKGROUND_MAX_AGE),
+                    "其他已登记杆状态异常")
+            if not self._input_connections_match():
+                raise GroupFault("板卡连接已变化")
             if not active:
                 return
             recipients = active
             if len(channels) == 1 and now >= next_read_only:
                 self._watch_other_channels(channels[0], now)
-                next_read_only = now + SCAN_PERIOD
+                next_read_only = now + SINGLE_PEER_POLL_PERIOD
             if now_s() >= due:
                 self.state = "running"
             self._publish("运行中" if self.state == "running" else "等待计划启动")

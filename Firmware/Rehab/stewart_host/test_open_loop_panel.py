@@ -1,3 +1,4 @@
+from copy import deepcopy
 import tempfile
 from pathlib import Path
 import unittest
@@ -25,8 +26,10 @@ class OpenLoopProfileTests(unittest.TestCase):
             make_profile(self.config, self.settings, "Z 升降", 1, 25)
 
     def test_reference_controls_all_presets_and_preserves_common_profile(self):
+        uncalibrated = deepcopy(self.config)
+        uncalibrated["calibration"]["home_height_mm"] = None
         with self.assertRaisesRegex(ValueError, "参考高度"):
-            make_profile(self.config, self.settings, "横滚", 1, 25)
+            make_profile(uncalibrated, self.settings, "横滚", 1, 25)
         platform = Platform(self.config)
         self.settings["open_loop_reference_height_mm"] = float(platform.home.position[2] * 1000)
         signs = np.array([row["extend_sign"] for row in self.settings["boards"]])

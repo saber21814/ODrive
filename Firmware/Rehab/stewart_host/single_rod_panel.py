@@ -4,12 +4,11 @@ import csv
 from copy import deepcopy
 from datetime import datetime
 import math
-import struct
 import tkinter as tk
 from tkinter import filedialog, ttk
 
 from native_faults import clear_board
-from open_loop_link import MAX_MOVE_MS
+from motion_profiles import make_single_profile
 from open_loop_panel import ACTIVE, STATES, save_settings, text_number
 
 
@@ -18,33 +17,6 @@ FIELDS = (
     ("电流 A", "1"), ("建流 s", "1"),
 )
 OBSERVED = ("未确认", "伸出", "回缩")
-
-
-def make_single_profile(direction, distance, speed, acceleration, current, ramp):
-    try:
-        values = (float(value) for value in (distance, speed, acceleration, current, ramp))
-        distance, speed, acceleration, current, ramp = struct.unpack("<5f", struct.pack("<5f", *values))
-    except (ValueError, TypeError, OverflowError, struct.error):
-        raise ValueError("请输入可由板卡接收的有限正数") from None
-    if direction not in (-1, 1) or not all(
-            math.isfinite(value) and value > 0 for value in (distance, speed, acceleration, current, ramp)):
-        raise ValueError("方向或单杆参数无效，参数须为有限正数")
-    if distance > 6000 or speed > 450:
-        raise ValueError("项目上限为 6000 rad、450 rad/s")
-    try:
-        current_ramp, = struct.unpack("<f", struct.pack("<f", current / ramp))
-    except OverflowError:
-        current_ramp = math.inf
-    if not math.isfinite(current_ramp) or current_ramp <= 0:
-        raise ValueError("电流和建流时间的组合超出板卡数值范围")
-    ramp_distance = speed**2 / (2 * acceleration)
-    motion = (math.sqrt(2 * distance / acceleration) if distance <= ramp_distance
-              else speed / acceleration + (distance - ramp_distance) / speed)
-    seconds = max(motion, ramp) + 0.3
-    if seconds * 1000 > MAX_MOVE_MS:
-        raise ValueError("预计运行时间超过板端 1350 s 时限")
-    duration = min(MAX_MOVE_MS, math.ceil((seconds + 0.7) * 1000))
-    return (direction * distance, direction * speed, acceleration, current, ramp), duration
 
 
 def apply_verified_settings(settings, serial, travelled, observed, current, ramp):
@@ -125,13 +97,17 @@ class SingleRodPanel(ttk.Frame):
 
     def select(self, _event=None):
         serial = self.choices.get(self.selection.get(), "")
-        if not serial or self.app.link is None or not self.app.link.select_single(serial):
+        if (not serial or self.app.link is None or self.app.legacy_motion_locked()
+                or not self.app.link.select_single(serial)):
             self.app.notice.set("当前无法切换板卡，请先确认运行已停止")
             return
+        self.set_selected_serial(serial)
+        self.app.notice.set("")
+
+    def set_selected_serial(self, serial):
         if serial == self.serial:
             return
         self.serial = serial
-        self.app.notice.set("")
         self.observed.set(OBSERVED[0])
         for variable, (_, default) in zip(self.values, FIELDS):
             variable.set(default)
@@ -142,7 +118,7 @@ class SingleRodPanel(ttk.Frame):
 
     def start(self):
         link = self.app.link
-        if link is None or self.app.closing or not self.serial:
+        if link is None or self.app.closing or not self.serial or self.app.legacy_motion_locked():
             return
         try:
             direction = 1 if self.direction.get() == "正向" else -1
@@ -154,13 +130,13 @@ class SingleRodPanel(ttk.Frame):
             self.app.notice.set(str(error))
             return
         self.observed.set(OBSERVED[0])
-        self.record = dict(job=job, serial=self.serial, planned=row, status=None,
+        self.record = dict(job=job, link=link, serial=self.serial, planned=row, status=None,
                            started=datetime.now().isoformat(timespec="seconds"))
         self.app.notice.set("")
 
     def clear_faults(self):
         link = self.app.link
-        if link is None or self.app.closing or not self.serial:
+        if link is None or self.app.closing or not self.serial or self.app.legacy_motion_locked():
             return
         action = None
         if self.app.open_transport == "USB":
@@ -210,13 +186,14 @@ class SingleRodPanel(ttk.Frame):
                          f"累计 {text_number(row.get('travelled_rad'))} rad  ·  轴状态 {axis if axis is not None else '—'}"
                          f"  ·  PWM {pwm}  ·  {diagnostics or '—'}")
         result = sample.get("single_result")
-        if (result and self.record and sample.get("job_id") == self.record["job"]
+        if (result and self.record and self.record["link"] is self.app.link
+                and sample.get("job_id") == self.record["job"]
                 and result["serial"] == self.record["serial"]):
             if self.record["status"] is None:
                 self.record["status"] = dict(result, confirmed=sample.get("stop_confirmed"))
             if self.record["status"]["confirmed"] is False and sample.get("stop_confirmed"):
                 self.record["status"].update(confirmed=True, reason=sample["reason"])
-        busy = sample.get("busy", False) or self.app.closing
+        busy = sample.get("busy", False) or self.app.closing or self.app.legacy_motion_locked()
         outcome = self.current_outcome()
         self.start_button.state(["!disabled"] if sample.get("single_ready") and not busy and row else ["disabled"])
         self.stop_button.state(["!disabled"] if is_run and busy and not sample.get("clearing")
@@ -238,7 +215,7 @@ class SingleRodPanel(ttk.Frame):
         outcome = self.current_outcome()
         if not outcome or outcome["result"] != "complete" or not outcome["confirmed"]:
             return
-        if self.app.link is None or self.app.link.snapshot().get("busy"):
+        if self.app.link is None or self.app.open_controls_locked():
             return
         try:
             updated = apply_verified_settings(self.settings, self.serial, outcome.get("travelled_rad") or 0,

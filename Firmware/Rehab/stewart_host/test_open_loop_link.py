@@ -7,6 +7,8 @@ from types import SimpleNamespace
 import unittest
 import zlib
 
+from fault_history import FaultHistory
+from open_loop_contract import InputGuard, connection_signature
 from open_loop_link import EPOCH, PREPARE, START_AT, STATUS, OpenCommand, OpenLoopLink, OpenPhase
 from open_loop_panel import make_profile
 from platform_link import clock_ms
@@ -164,8 +166,8 @@ class UsbOpenLoopTest(unittest.TestCase):
         self.streams.append(stream)
         return stream
 
-    def link(self, *, ready=True):
-        group = OpenLoopLink(self.boards, drivers=lambda: (self._open, lambda: self.ports))
+    def link(self, *, ready=True, history=None):
+        group = OpenLoopLink(self.boards, drivers=lambda: (self._open, lambda: self.ports), fault_history=history)
         group.start()
         self.addCleanup(self.finish, group)
         if ready:
@@ -539,6 +541,43 @@ class UsbOpenLoopTest(unittest.TestCase):
         peer_status = {slot for stamp, slot, op, cmd in self.events
                        if stamp >= since and op == "write" and cmd == OpenCommand.STATUS and slot != 1}
         self.assertEqual(peer_status, set(range(2, 7)))
+
+    def test_guarded_keyboard_single_stops_when_registered_peer_faults(self):
+        history = FaultHistory(self.boards.parent / "faults")
+        self.addCleanup(history.close)
+        group = self.link(history=history)
+        self.devices[0].motion_time = 2.0
+        serial = "000000000001"
+        self.assertTrue(group.select_single(serial))
+        ready = self.until(group, lambda view: view["single_ready"])
+        guard = InputGuard(ready["job_id"], connection_signature(ready["boards"]))
+        self.assertIsNotNone(group.run_single(serial, DEFAULT_ROWS[0], 3000, check_surroundings=True, guard=guard))
+        self.until(group, lambda view: view["state"] == "running")
+        self.devices[2].phase = OpenPhase.FAULT
+        done = self.until(group, lambda view: not view["busy"] and view["state"] == "fault")
+        self.assertTrue(done["stop_confirmed"])
+        self.assertIn("通道 3", done["reason"])
+        self.assertEqual(self.devices[0].phase, OpenPhase.STOPPED)
+        writes = {slot for _, slot, op, cmd in self.events
+                  if op == "write" and OpenCommand.PREPARE <= cmd <= OpenCommand.STOP}
+        self.assertEqual(writes, {1})
+        self.assertTrue(done["single_ready"])
+        self.assertIsNone(group.run_single(serial, DEFAULT_ROWS[0], 3000, check_surroundings=True))
+        self.assertTrue(history.flush(1))
+        record, = history.records()
+        first, = (row for row in record["rods"] if row["role"] == "first_reported")
+        self.assertEqual(first["slot"], 3)
+        self.assertEqual(first["faults"]["platform"], 1)
+
+    def test_keyboard_guard_rejects_after_other_batch_completed(self):
+        group = self.link()
+        initial = group.snapshot()
+        guard = InputGuard(initial["job_id"], connection_signature(initial["boards"]))
+        self.assertTrue(group.run(DEFAULT_ROWS, 1200))
+        done = self.until(group, lambda view: view["state"] == "complete" and view["ready"])
+        self.assertNotEqual(done["job_id"], guard.job_id)
+        self.assertFalse(group.run(DEFAULT_ROWS, 1200, guard=guard))
+        self.assertEqual([len(board.prepares) for board in self.devices], [1] * 6)
 
     def test_single_drop_locks_out_motion_until_readback_and_never_restarts(self):
         group = self.link()

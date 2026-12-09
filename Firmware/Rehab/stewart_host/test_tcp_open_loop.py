@@ -12,6 +12,7 @@ import unittest
 import zlib
 
 from fault_history import FaultHistory
+from open_loop_contract import InputGuard, connection_signature
 from open_loop_link import STATUS, OpenCommand, OpenLoopLink, OpenPhase
 from rh_transport import Command, HEADER, IDENTITY, WORD
 from test_open_loop_link import BoardModel, DEFAULT_ROWS, custom_lift_profile
@@ -377,6 +378,18 @@ class TcpOpenLoopTest(unittest.TestCase):
         self.until(link, lambda v: v["state"] == "complete")
         self.assertEqual(self.writes(OpenCommand.START_AT), [2])
         self.assertTrue(all(slot == 2 for slot in self.writes(OpenCommand.HEARTBEAT)))
+
+    def test_guarded_keyboard_single_accepts_a_standalone_registered_rod_over_tcp(self):
+        self.register((2,))
+        link = self.start((2,))
+        serial = "000000000002"
+        self.assertTrue(link.select_single(serial))
+        sample = self.until(link, lambda v: v["single_ready"])
+        guard = InputGuard(sample["job_id"], connection_signature(sample["boards"]))
+        self.assertIsNotNone(link.run_single(serial, DEFAULT_ROWS[1], 600, check_surroundings=True, guard=guard))
+        complete = self.until(link, lambda v: not v["busy"] and v["state"] == "complete")
+        self.assertTrue(complete["stop_confirmed"])
+        self.assertEqual(self.writes(OpenCommand.START_AT), [2])
 
     def test_disconnect_sends_stop_to_healthy_peers_without_restart(self):
         for board in self.boards:

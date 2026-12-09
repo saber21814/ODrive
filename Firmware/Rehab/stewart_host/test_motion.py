@@ -14,6 +14,8 @@ from stewart_motion.model import _segment_clearances
 class PlatformMotionTests(unittest.TestCase):
     def test_real_platform_requires_measured_joint_and_collision_envelope(self):
         cfg = load_config(DEFAULT_CONFIG)
+        cfg["calibration"].update(joint_center_min_mm=None, joint_center_max_mm=None,
+                                  home_height_mm=None, source="UNMEASURED")
         platform = Platform(cfg)
         cfg["calibration"].update(
             joint_center_min_mm=cfg["demo"]["joint_center_min_mm"],

@@ -10,6 +10,7 @@ from tkinter import ttk
 
 from fault_history import FaultHistory, show_fault_history
 from fault_readback import USB_FAULT_TIMEOUT
+from keyboard_panel import KeyboardPanel
 from native_faults import CLEAR_COMMAND_TIMEOUT
 from open_loop_panel import OpenLoopPanel
 from provision_panel import ProvisionDialog
@@ -19,7 +20,7 @@ from vision import CameraWorker, read_imu
 
 
 APP_DIR = Path(__file__).resolve().parent
-VERSION = "FOC-stewart-TCP-open-loop"
+VERSION = "FOC-stewart V2.0"
 USB_VIEW, ETHERNET_VIEW, CLOSED_VIEW, SIM_VIEW = "实机 USB", "实机网口", "网口闭环", "仿真"
 OPEN_VIEWS = (USB_VIEW, ETHERNET_VIEW)
 BG, PANEL, INK, MUTED = "#e9eff3", "#ffffff", "#163142", "#526978"
@@ -65,6 +66,7 @@ class DesktopApp:
         self.pending = None
         self.min_clearance = None
         self.closing = False
+        self.update_timer = None
         self.imu = None
         self.sample = {}
         self.retiring_thread = None
@@ -134,7 +136,7 @@ class DesktopApp:
         self.network_setup_button.grid(row=0, column=3, rowspan=2, padx=(10, 0))
         self.network_setup_button.grid_remove()
         self.fault_history_button = ttk.Button(header, text="故障记录",
-                                               command=lambda: show_fault_history(self.root, self.fault_history))
+                                               command=self.open_fault_history)
         self.fault_history_button.grid(row=0, column=4, rowspan=2, padx=(10, 0))
 
         main = self.motion_panel = ttk.Frame(self.root, style="Workspace.TFrame", padding=(18, 12, 18, 8))
@@ -151,6 +153,8 @@ class DesktopApp:
         self.single_panel = SingleRodPanel(self.open_tabs, self)
         self.open_tabs.add(self.open_panel, text="六路联动")
         self.open_tabs.add(self.single_panel, text="单杆调试")
+        self.keyboard_panel = KeyboardPanel(self.open_tabs, self)
+        self.open_tabs.add(self.keyboard_panel, text="键盘操控")
 
     def _select_layout(self):
         if self.view.get() == ETHERNET_VIEW:
@@ -245,11 +249,12 @@ class DesktopApp:
         self.status.set("选择水平升降或沿边滚球")
 
     def switch_view(self, _event=None):
+        self.keyboard_panel.suspend()
         if self.provisioning is not None:
             self.view.set(self.active_view)
             self.provisioning.lift()
             return
-        if self.active_view in OPEN_VIEWS and self.link is not None and self.link.snapshot().get("busy"):
+        if self.active_view in OPEN_VIEWS and self.open_controls_locked():
             self.view.set(self.active_view)
             self.notice.set("请先停止开环试验并确认 PWM 已关闭")
             return
@@ -259,6 +264,7 @@ class DesktopApp:
             self.retiring_thread = self.link.thread
             self.link.close()
             self.link = None
+        self.keyboard_panel.control.attach(None)
         self.simulation = None
         self.live = self.pose = self.platform = self.fk_previous = None
         self.imu = None
@@ -283,16 +289,18 @@ class DesktopApp:
     def open_provisioning(self, *, network=False, serial=""):
         if self.closing or self.view.get() not in OPEN_VIEWS:
             return
+        self.keyboard_panel.suspend()
         if self.provisioning is not None:
             self.provisioning.lift()
             return
+        if self.open_controls_locked():
+            self.notice.set("请先停止试验并确认 PWM 已关闭")
+            return
         if self.link is not None:
-            if self.link.snapshot().get("busy"):
-                self.notice.set("请先停止试验并确认 PWM 已关闭")
-                return
             self.retiring_thread = self.link.thread
             self.link.close()
             self.link = None
+            self.keyboard_panel.control.attach(None)
         released = self.open_panel.disable_usb_monitor(release=True)
         self.sample = {"reason": "USB 板卡配置中，运动连接已暂停"}
         dialog = self.provisioning = ProvisionDialog(self, network=network, preferred_serial=serial)
@@ -316,6 +324,27 @@ class DesktopApp:
         self.open_panel.load()
         self._connect_hardware()
 
+    def open_fault_history(self):
+        self.keyboard_panel.suspend()
+        if not self.closing and self.provisioning is None and not self.open_controls_locked():
+            show_fault_history(self.root, self.fault_history)
+
+    def legacy_motion_locked(self):
+        panel = getattr(self, "keyboard_panel", None)
+        return bool(panel and (panel.control.armed or panel.control.interlocked))
+
+    def open_controls_locked(self):
+        if self.legacy_motion_locked():
+            return True
+        if self.link is None:
+            return False
+        try:
+            sample = self.link.snapshot()
+        except Exception:
+            return True
+        return (not isinstance(sample, dict) or sample.get("busy") is not False
+                or sample.get("stop_confirmed") is not True)
+
     def _connect_hardware(self):
         view = self.view.get()
         if self.closing or self.provisioning is not None or view == SIM_VIEW or self.link is not None:
@@ -333,13 +362,15 @@ class DesktopApp:
                                     firmware_repo=self.open_panel.settings.get("firmware_repo"),
                                     usb_monitor=self.usb_monitor if view == ETHERNET_VIEW else None)
                 if self.single_panel.serial and not link.select_single(self.single_panel.serial):
-                    self.single_panel.serial = ""
+                    self.single_panel.set_selected_serial("")
             else:
                 from platform_link import GroupLink
 
                 link = GroupLink(self.args.boards, self.args.calibration)
             link.start()
             self.link = link
+            if view in OPEN_VIEWS:
+                self.keyboard_panel.control.attach(link, self.single_panel.serial)
         except (OSError, ValueError, KeyError, TypeError, ImportError) as error:
             self.sample = {"reason": f"无法启动板卡连接 · {error}"}
             return
@@ -407,8 +438,12 @@ class DesktopApp:
     def stop(self):
         if self.simulation is not None:
             self.simulation.stop()
-        if self.link is not None:
+        keyboard = self.keyboard_panel
+        if self.link is not None and keyboard.control.link is self.link:
+            keyboard.control.stop(disarm=True)
+        elif self.link is not None:
             self.link.stop()
+        keyboard.suspend()
         self.live = self.pending = None
 
     def _live_ready(self, mode):
@@ -450,6 +485,9 @@ class DesktopApp:
             self.pose = self.fk_previous = pose
 
     def update(self):
+        self.update_timer = None
+        if self.closing:
+            return
         now = time.monotonic()
         dt = min(now - self.last_tick, 0.04)
         self.last_tick = now
@@ -463,7 +501,14 @@ class DesktopApp:
                     self.simulation = None
         elif self.view.get() in OPEN_VIEWS:
             if self.link is not None:
-                self.sample = self.link.snapshot()
+                try:
+                    sample = self.link.snapshot()
+                    if not isinstance(sample, dict) or not isinstance(sample.get("boards"), (list, tuple)):
+                        raise ValueError("板卡回读缺失")
+                    self.sample = sample
+                except Exception as error:
+                    self.sample = {"reason": f"读取开环状态失败 · {error}"}
+            self.keyboard_panel.tick(self.link, self.sample)
         elif self.link is not None:
             self.sample = self.link.snapshot()
             self._real_pose()
@@ -485,7 +530,7 @@ class DesktopApp:
         if paint:
             self.last_draw = now
             self.redraw()
-        self.root.after(20, self.update)
+        self.update_timer = self.root.after(20, self.update)
 
     def redraw(self):
         view = self.view.get()
@@ -494,15 +539,19 @@ class DesktopApp:
         elif view in OPEN_VIEWS:
             self.open_panel.paint(self.sample)
             self.single_panel.paint(self.sample)
+            self.keyboard_panel.paint()
         else:
             self._hardware_view()
         self.lift_button.state(["!disabled"] if self._button_ready("lift") else ["disabled"])
         self.ball_button.state(["!disabled"] if self._button_ready("ball") else ["disabled"])
         self.camera_button.state(["!disabled"] if view == CLOSED_VIEW and self.link is not None else ["disabled"])
         single_tab = view in OPEN_VIEWS and self.open_tabs.select() == str(self.single_panel)
+        keyboard_tab = view in OPEN_VIEWS and self.open_tabs.select() == str(self.keyboard_panel)
         single_stop = bool(self.sample.get("run_serial")) if self.sample.get("busy") else single_tab
-        self.stop_button.configure(text="停止单杆" if view in OPEN_VIEWS and single_stop else "全组停止")
-        configuring = self.provisioning is not None or self.closing or self.sample.get("busy")
+        self.stop_button.configure(text="停止单杆" if view in OPEN_VIEWS and single_stop and not keyboard_tab
+                                   else "全组停止")
+        configuring = (self.provisioning is not None or self.closing or self.sample.get("busy")
+                       or self.keyboard_panel.control.interlocked)
         self.network_setup_button.state(("disabled",) if configuring else ("!disabled",))
         self.fault_history_button.configure(text="故障记录 · 保存失败" if self.fault_history.error else "故障记录")
         self.fault_history_button.state(("disabled",) if configuring else ("!disabled",))
@@ -610,12 +659,16 @@ class DesktopApp:
             canvas.create_text(13, 13, anchor="nw", text=f"完成 {laps} 圈", fill="#d3e5e7")
 
     def close(self):
+        self.keyboard_panel.suspend()
         if self.provisioning is not None:
             self.provisioning.close()
             return
         if self.closing:
             return
         self.closing = True
+        if self.update_timer is not None:
+            self.root.after_cancel(self.update_timer)
+            self.update_timer = None
         if self.camera is not None:
             self.camera.close()
         self.stop()
@@ -792,6 +845,9 @@ def main(argv=None):
             assert not app.open_panel.monitor_frame.winfo_manager()
             assert app.open_tabs.winfo_manager() == "pack" and not app.motion_panel.winfo_manager()
             assert app.open_tabs.select() == str(app.open_panel)
+            assert str(app.keyboard_panel) in app.open_tabs.tabs()
+            assert not app.keyboard_panel.control.armed
+            assert app.keyboard_panel.enable_button.instate(["disabled"])
             app.open_tabs.select(app.single_panel)
             app.redraw()
             assert app.single_panel.start_button.instate(["disabled"])
