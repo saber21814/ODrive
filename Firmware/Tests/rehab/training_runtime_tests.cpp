@@ -756,13 +756,18 @@ static uint32_t continuous_target(uint32_t epoch,uint32_t seq,uint32_t at,float 
     return result_code(request(rw::Command::OpenContinuousVelocity,port,connection,payload,sizeof(payload)));
 }
 
-static uint32_t continuous_start(uint32_t epoch,unsigned port=0,uint32_t connection=0,
-                                 uint32_t duration=1300,bool queue=true) {
+static uint32_t continuous_prepare(uint32_t epoch,float speed,unsigned port=0,uint32_t connection=0,
+                                   uint32_t duration=1300) {
     uint8_t payload[28]{};
     rw::Writer writer{payload,sizeof(payload)};
-    writer.word(epoch);writer.real(10);writer.real(10);writer.real(10);writer.real(2);writer.real(.02f);
+    writer.word(epoch);writer.real(10);writer.real(speed);writer.real(10);writer.real(2);writer.real(.02f);
     writer.word(duration);
-    CHECK(result_code(request(rw::Command::OpenContinuousPrepare,port,connection,payload,sizeof(payload)))==0);
+    return result_code(request(rw::Command::OpenContinuousPrepare,port,connection,payload,sizeof(payload)));
+}
+
+static uint32_t continuous_start(uint32_t epoch,unsigned port=0,uint32_t connection=0,
+                                 uint32_t duration=1300,bool queue=true) {
+    CHECK(continuous_prepare(epoch,10.f,port,connection,duration)==0);
     const auto due=mock_now_ms+100;
     CHECK(open_word(rw::Command::OpenStartAt,epoch,due,port,connection)==0);
     if(queue)CHECK(continuous_target(epoch,1,due,6,port,connection)==0);
@@ -835,6 +840,38 @@ static void continuous_missing_first_and_stop_priority() {
     CHECK(!rp::usb_open_owned() && rp::usb_open.outcome==rp::BenchEnd::Stopped);
 }
 
+static void continuous_speed_limits() {
+    constexpr uint32_t epoch=815;
+    boot_bench();
+    CHECK(continuous_prepare(epoch,100.01f)==uint32_t(Result::InvalidConfig));
+    CHECK(!rp::usb_open_owned() && !motors[0].is_armed_);
+    CHECK(continuous_prepare(epoch,100.f)==0);
+    const auto due=mock_now_ms+100;
+    CHECK(open_word(rw::Command::OpenStartAt,epoch,due)==0);
+    CHECK(continuous_target(epoch,1,due,100.01f)==uint32_t(Result::Stale));
+    CHECK(continuous_target(epoch,1,due,-100.01f)==uint32_t(Result::Stale));
+    CHECK(continuous_target(epoch,1,due,100.f)==0);
+    mock_now_ms=due;rp::usb_open_update();arm_bench();
+    auto& loop=axes[0].open_loop_controller_;
+    mock_now_ms=due+21;rp::fast_guard();
+    CHECK(loop.target_vel_==100.f && motors[0].is_armed_);
+    CHECK(continuous_target(epoch,2,due+90,-100.f)==0);
+    loop.phase_vel_=1.f;
+    mock_now_ms=due+90;rp::fast_guard();
+    CHECK(loop.target_vel_==0.f && motors[0].is_armed_);
+    loop.phase_vel_=0.f;
+    ++mock_now_ms;rp::fast_guard();
+    CHECK(loop.target_vel_==-100.f && motors[0].is_armed_);
+    CHECK(open_word(rw::Command::OpenStop,epoch)==0 && !motors[0].is_armed_);
+
+    boot_bench();
+    CHECK(continuous_prepare(epoch,30.f)==0);
+    const auto lower_due=mock_now_ms+100;
+    CHECK(open_word(rw::Command::OpenStartAt,epoch,lower_due)==0);
+    CHECK(continuous_target(epoch,1,lower_due,100.f)==uint32_t(Result::Stale));
+    CHECK(continuous_target(epoch,1,lower_due,30.f)==0);
+}
+
 static void continuous_budgets_and_disconnect() {
     constexpr uint32_t epoch=814;
     boot_bench();continuous_start(epoch);arm_bench();
@@ -863,6 +900,6 @@ int main(){try{
     stewart_host_loss(0,true);stewart_host_loss(0,false);stewart_host_loss(2,false);
     usb_open_run_and_stop();usb_open_expiries();tcp_open_ownership();tcp_open_disconnect();
     continuous_one_ramp_reverse_and_ttl();continuous_missing_first_and_stop_priority();
-    continuous_budgets_and_disconnect();
+    continuous_budgets_and_disconnect();continuous_speed_limits();
     std::printf("PASS: %u V1.3 training/native integration checks\n",checks);
 }catch(const TestFailure&){return 1;}return 0;}

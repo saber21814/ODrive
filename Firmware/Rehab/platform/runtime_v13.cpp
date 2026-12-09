@@ -58,7 +58,7 @@ uint32_t bench_session=0;
 constexpr uint32_t cont_status_revision = 1;
 constexpr uint32_t cont_max_duration_ms = 5000;
 constexpr uint32_t cont_max_ttl_ms = 160;
-constexpr float cont_max_speed = 30.0f;
+constexpr float cont_max_speed = 100.0f;
 constexpr float cont_max_accel = 10.0f;
 constexpr float cont_max_path = 25.0f;
 
