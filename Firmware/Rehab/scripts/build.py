@@ -41,6 +41,31 @@ def source_digest():
         digest.update(path.relative_to(ROOT).as_posix().encode());digest.update(path.read_bytes())
     return digest.hexdigest()
 
+def run_tup(log_path, jobs):
+    def attempt(workers):
+        with log_path.open('w', encoding='utf-8') as log:
+            return subprocess.run(['tup', '--quiet', '-no-environ-check', f'-j{workers}'],
+                                  cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
+
+    result = attempt(jobs)
+    if result.returncode == 0:
+        return result
+
+    failure = log_path.read_text(encoding='utf-8', errors='replace').replace('\\', '/')
+    temporary_output_failure = '.tup/tmp/output-' in failure and (
+        'Unable to open file for comparison' in failure
+        or 'Unable to unlink sub-process output file' in failure
+    )
+    if not temporary_output_failure:
+        return result
+
+    first_log = 'parallel-attempt.log' if jobs > 1 else 'serial-attempt.log'
+    shutil.copy2(log_path, log_path.with_name(first_log))
+    print('Tup temporary output is inaccessible; retrying once with one job.', flush=True)
+    time.sleep(0.5)
+    return attempt(1)
+
+
 def build(profile, jobs=1, board='v12'):
     if profile not in ('baseline', *PROFILES) or board not in ('v12', 'v13'):
         raise RuntimeError('Unsupported build profile or board')
@@ -72,17 +97,7 @@ def build(profile, jobs=1, board='v12'):
             'temporary_sha256':hashlib.sha256(temporary).hexdigest()},indent=2),encoding='utf-8')
         config.write_bytes(temporary)
         subprocess.run([sys.executable, '-B', str(ROOT.parent/'tools/odrive/version.py'), '--output', 'autogen/version.c'], cwd=ROOT, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        with (dest/'build.log').open('w', encoding='utf-8') as log:
-            # Serial jobs avoid Windows tup temporary-output races and allow the
-            # same command to run reliably alongside host test compilation.
-            result = subprocess.run(['tup', '--quiet', '-no-environ-check', f'-j{jobs}'], cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
-        # Retry only the known Windows tup temporary-output race, serially.
-        # Compilation/link failures are not retried or hidden.
-        first_log=(dest/'build.log').read_text(encoding='utf-8',errors='replace')
-        if result.returncode and jobs>1 and '.tup/tmp/' in first_log and ('Unable to open file for comparison' in first_log or 'Unable to unlink sub-process output' in first_log):
-            shutil.copy2(dest/'build.log', dest/'parallel-attempt.log')
-            with (dest/'build.log').open('w',encoding='utf-8') as log:
-                result=subprocess.run(['tup','--quiet','-no-environ-check','-j1'],cwd=ROOT,stdout=log,stderr=subprocess.STDOUT)
+        result = run_tup(dest / 'build.log', jobs)
         if result.returncode:
             print((dest/'build.log').read_text(encoding='utf-8', errors='replace')[-14000:])
             raise RuntimeError(f'{profile} failed; see {dest / "build.log"}')

@@ -132,6 +132,41 @@ class ProjectEntryTests(unittest.TestCase):
         self.assertNotIn('programmer', self.exercise('flash', build_error=True))
         self.assertNotIn('programmer', self.exercise('flash', validate_error=True))
 
+    def run_tup_with_results(self, jobs, *attempts):
+        log = self.folder / 'build.log'
+        outcomes = iter(attempts)
+
+        def run(command, *, cwd, stdout, stderr):
+            code, output = next(outcomes)
+            stdout.write(output)
+            return project.firmware_build.subprocess.CompletedProcess(command, code)
+
+        with patch.object(project.firmware_build.subprocess, 'run', side_effect=run) as calls, \
+                patch.object(project.firmware_build.time, 'sleep'), \
+                contextlib.redirect_stdout(io.StringIO()):
+            result = project.firmware_build.run_tup(log, jobs)
+        return result.returncode, [call.args[0][-1] for call in calls.call_args_list]
+
+    def test_serial_tup_build_retries_temporary_output_failure(self):
+        failure = ('./build/ODriveFirmware.map: Broken pipe\n'
+                   'tup error: Unable to open file for comparison.\n'
+                   '.tup/tmp/output-695: Permission denied\n')
+        self.assertEqual(self.run_tup_with_results(1, (1, failure), (0, 'success')), (0, ['-j1', '-j1']))
+        self.assertEqual((self.folder / 'serial-attempt.log').read_text(), failure)
+        self.assertEqual((self.folder / 'build.log').read_text(), 'success')
+
+    def test_tup_retries_parallel_temp_failure_once_and_stays_failed(self):
+        failure = (r'.tup\tmp\output-695: Permission denied' + '\n'
+                   'tup error: Unable to unlink sub-process output file.\n')
+        self.assertEqual(self.run_tup_with_results(4, (1, failure), (1, failure)), (1, ['-j4', '-j1']))
+        self.assertEqual((self.folder / 'parallel-attempt.log').read_text(), failure)
+        self.assertEqual((self.folder / 'build.log').read_text(), failure)
+
+    def test_tup_does_not_retry_a_compiler_failure(self):
+        failure = 'motor.cpp:17: error: unexpected declaration'
+        self.assertEqual(self.run_tup_with_results(1, (1, failure)), (1, ['-j1']))
+        self.assertFalse((self.folder / 'serial-attempt.log').exists())
+
     def test_lock_rejects_second_operation_and_releases(self):
         with patch.object(project, 'FW', self.folder):
             with project.project_lock():

@@ -468,3 +468,27 @@ single-save handling across disconnect, and post-reset NVM verification.
 A TCP identity and ten-status check uses the assigned slot
 address. Offline tests use fake hardware and loopback transports. Physical
 USB-only configuration of a blank-NVM board and motor motion remain pending.
+
+### 2026-12-09 V2.1 build and flash preflight
+
+Independent review covered the continuous firmware and simulation changes in
+`5ac24293` and `58bad4ea`, plus the Stewart host changes in `104056ad`. The
+manifest registers the exact current bytes for twelve changed paths and
+four new imports in the host: `keyboard_panel.py`, `manual_controller.py`,
+`motion_profiles.py`, and `open_loop_contract.py`. The two historical
+manifests and the guard logic are retained as the reference for checks.
+
+`make flash-check` passed both source checks, built the V1.3 full profile,
+and verified the dedicated ELF before printing the ST-Link command in
+dry-run mode.
+
+### 2026-12-09 Git Bash serial Tup retry
+
+Independent review confirmed that the existing Windows Tup temporary-output
+recovery only ran after a parallel build. The original project flash entrypoint
+builds serially, and a subsequent Git Bash dry run recovered without an
+ACL change. Both serial and parallel attempts now retry once with one job
+when Tup reports an inaccessible temporary output file. The first log remains
+available and a repeated failure still blocks programming. The entrypoint
+suite passed all 18 tests, including serial recovery, retry exhaustion and
+an ordinary compiler error.
